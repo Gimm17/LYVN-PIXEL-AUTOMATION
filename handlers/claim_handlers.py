@@ -34,7 +34,8 @@ async def cmd_claim(update, context: ContextTypes.DEFAULT_TYPE):
     context.bot_data["bridge"] = bridge
 
     async def send(text):
-        await context.bot.send_message(chat_id, text, parse_mode="Markdown")
+        # plain text: URL checkout mengandung '_' yang merusak parser Markdown
+        await context.bot.send_message(chat_id, text)
 
     def worker(report):
         _run_claim_flow(report, store, mgr, bridge, email, acc)
@@ -122,4 +123,4 @@ async def on_cancel(update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     if bridge:
         bridge.cancel()
-    await query.edit_message_text(reply_markup=None)
+    await query.edit_message_text(text="❌ Dibatalkan.")

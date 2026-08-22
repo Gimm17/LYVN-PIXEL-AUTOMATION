@@ -26,7 +26,8 @@ async def cmd_create(update, context: ContextTypes.DEFAULT_TYPE):
     hint = generate_username("user", random.choice(["lyvn", "pixel", "auto"]))
 
     async def send(text):
-        await context.bot.send_message(chat_id, text, parse_mode="Markdown")
+        # plain text: email/URL bisa mengandung karakter Markdown
+        await context.bot.send_message(chat_id, text)
 
     def worker(report, store_ref=store, mgr_ref=mgr, bridge_ref=bridge, hint_ref=hint):
         _run_create_flow(report, store_ref, mgr_ref, bridge_ref, hint_ref)

@@ -8,10 +8,24 @@ from core.store import AccountStore
 from handlers.common import require_admin
 import handlers.ui as ui
 
+_STORE_KEY_CACHE: str | None = None
+
+
+def _resolve_key() -> str:
+    """Key Fernet stabil untuk sesi ini: dari .env, atau generate sekali lalu
+    disimpan (key baru per-panggilan bikin data tak terbaca antar perintah)."""
+    global _STORE_KEY_CACHE
+    if config.ENCRYPTION_KEY:
+        return config.ENCRYPTION_KEY
+    if _STORE_KEY_CACHE is None:
+        _STORE_KEY_CACHE = Fernet.generate_key().decode()
+        print("⚠️ ENCRYPTION_KEY kosong di .env — memakai key sementara sesi ini. "
+              "Data akun TIDAK akan terbaca setelah bot direstart!")
+    return _STORE_KEY_CACHE
+
 
 def make_store() -> AccountStore:
-    key = config.ENCRYPTION_KEY or Fernet.generate_key().decode()
-    return AccountStore(config.DATA_DIR / "accounts.json", key)
+    return AccountStore(config.DATA_DIR / "accounts.json", _resolve_key())
 
 
 @require_admin
