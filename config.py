@@ -1,5 +1,6 @@
 """Konfigurasi terpusat: env parsing, URL Google, keyword, selector."""
 import os
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).parent
@@ -19,7 +20,10 @@ def _load_local_env(path: Path = ROOT / ".env") -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, val = line.partition("=")
-        os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+        val = re.sub(r"\s+#.*$", "", val).strip().strip('"').strip("'")
+        if not val:
+            continue  # nilai kosong dianggap tidak diset (default tetap berlaku)
+        os.environ.setdefault(key.strip(), val)
 
 
 _load_local_env()
