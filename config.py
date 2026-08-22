@@ -1,0 +1,105 @@
+"""Konfigurasi terpusat: env parsing, URL Google, keyword, selector."""
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).parent
+DATA_DIR = ROOT / "data"
+LOGS_DIR = ROOT / "logs"
+PROFILES_DIR = ROOT / "chrome_profiles"
+for d in (DATA_DIR, LOGS_DIR, PROFILES_DIR):
+    d.mkdir(exist_ok=True)
+
+
+def _load_local_env(path: Path = ROOT / ".env") -> None:
+    """Parser .env ringan (pola autopixel) — tanpa dependency."""
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+
+
+_load_local_env()
+
+
+def _env_text(key: str, default: str = "") -> str:
+    return os.environ.get(key, default)
+
+
+def _env_flag(key: str, default: bool = False) -> bool:
+    return os.environ.get(key, str(default)).strip().lower() in ("1", "true", "yes", "y")
+
+
+def _env_int(key: str, default: int = 0) -> int:
+    try:
+        return int(os.environ.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# --- Telegram ---
+TELEGRAM_BOT_TOKEN = _env_text("TELEGRAM_BOT_TOKEN")
+ADMIN_USER_IDS = {
+    int(x) for x in _env_text("ADMIN_USER_IDS").replace(";", ",").split(",") if x.strip().isdigit()
+}
+ENCRYPTION_KEY = _env_text("ENCRYPTION_KEY")
+HEADLESS = _env_flag("HEADLESS", True)
+
+# --- Runtime ---
+MAX_RETRIES = _env_int("MAX_RETRIES", 3)
+MANUAL_TIMEOUT_SECONDS = _env_int("MANUAL_TIMEOUT_SECONDS", 300)
+STEP_DELAY_RANGE = (1.5, 4.0)          # jeda humanized antar aksi
+RETRY_DELAY_RANGE = (15.0, 30.0)       # jeda antar attempt
+SESSION_TTL_SECONDS = _env_int("SESSION_TTL_SECONDS", 1800)
+PROXIES_FILE = ROOT / "proxies.txt"
+
+# --- URL Google ---
+LOGIN_URL = "https://accounts.google.com/signin/v2/identifier"
+SIGNUP_URL = "https://accounts.google.com/signup/v2/createaccount"
+OFFERS_URL = "https://one.google.com/offers"
+PLANS_URL = "https://one.google.com/about/plans"
+WARMUP_URL = "https://news.google.com"
+MYACCOUNT_URL = "https://myaccount.google.com"
+
+OFFER_KEYWORDS = [
+    "gemini pro", "gemini advanced", "ai premium", "google one ai",
+    "12 month", "12-month", "free trial", "trial", "claim", "redeem",
+    "activate", "get started",
+]
+CHECKOUT_URL_PATTERNS = [
+    "payments.google.com", "one.google.com/checkout", "one.google.com/offer",
+    "one.google.com/redeem", "partner-eft-onboard",
+    "store.google.com/subscriptions", "play.google.com/store/account",
+]
+
+# --- Selector (kumpulan terpusat agar mudah dipatch saat Google mengubah UI) ---
+LOGIN_SELECTORS = {
+    "email_input": 'input[type="email"]',
+    "email_next": "#identifierNext",
+    "password_input": 'input[type="password"]',
+    "password_next": "#passwordNext",
+    "totp_input": "#totpPin",
+    "totp_next": "#totpNext",
+    "try_another_way": 'button[data-challengetype], ul li div[data-challengeindex]',
+}
+
+SIGNUP_SELECTORS = {
+    "first_name": 'input[name="firstName"]',
+    "last_name": 'input[name="lastName"]',
+    "next_button": 'div[role="button"] span, button span',
+    "day": '#day, input[name="day"]',
+    "month": 'select#month, select[name="month"]',
+    "year": '#year, input[name="year"]',
+    "gender": 'select#gender, select[name="gender"]',
+    "gmail_radio_create": 'div[role="radio"][data-value="custom"], #customOption',
+    "username_input": 'input[name="Username"]',
+    "password_input": 'input[name="Passwd"]',
+    "password_confirm": 'input[name="PasswdAgain"]',
+    "phone_input": 'input[name="phoneNumber"], input[type="tel"]',
+    "otp_input": 'input[name="code"], #code',
+    "skip_button": 'span.skip, button span.skip',
+    "yes_enroll": 'button span.agree, div[role="button"].agree',
+}
