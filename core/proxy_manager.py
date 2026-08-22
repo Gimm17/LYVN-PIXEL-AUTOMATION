@@ -39,17 +39,22 @@ def parse_proxy_line(line: str) -> Proxy | None:
     try:
         if "://" in line:  # scheme://[user:pass@]host:port
             u = urlparse(line)
+            if not u.hostname:
+                return None
             return Proxy(u.hostname, u.port or 80, u.username or "", u.password or "", u.scheme)
+        # host:port:user:pass dicek dulu agar password boleh mengandung '@'
+        parts = line.split(":")
+        if len(parts) >= 4:  # host:port:user:pass
+            return Proxy(parts[0], int(parts[1]), parts[2], ":".join(parts[3:]))
         if "@" in line:  # user:pass@host:port
             auth, _, hp = line.rpartition("@")
             user, _, pwd = auth.partition(":")
             host, _, port = hp.partition(":")
+            if not host:
+                return None
             return Proxy(host, int(port), user, pwd)
-        parts = line.split(":")
         if len(parts) == 2:  # host:port
             return Proxy(parts[0], int(parts[1]))
-        if len(parts) == 4:  # host:port:user:pass
-            return Proxy(parts[0], int(parts[1]), parts[2], parts[3])
     except (ValueError, AttributeError):
         return None
     return None
