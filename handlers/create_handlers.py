@@ -24,13 +24,18 @@ async def cmd_create(update, context: ContextTypes.DEFAULT_TYPE):
     bridge = CaptchaBridge(config.MANUAL_TIMEOUT_SECONDS)
     context.bot_data["bridge"] = bridge
     hint = generate_username("user", random.choice(["lyvn", "pixel", "auto"]))
+    sticky_key = f"{hint}@gmail.com"   # sama dengan key /claim agar IP konsisten
 
     async def send(text):
         # plain text: email/URL bisa mengandung karakter Markdown
         await context.bot.send_message(chat_id, text)
 
-    def worker(report, store_ref=store, mgr_ref=mgr, bridge_ref=bridge, hint_ref=hint):
-        _run_create_flow(report, store_ref, mgr_ref, bridge_ref, hint_ref)
+    def worker(report, bridge_ref=bridge, hint_ref=sticky_key):
+        # notify: kirim prompt challenge ke Telegram sebelum thread memblokir
+        bridge_ref._notify = lambda prompt, kind: report(
+            f"🔔 *Challenge* ({kind}):\n{prompt}\n\nBalas dengan mengetik jawabannya "
+            "di chat ini.")
+        _run_create_flow(report, store, mgr, bridge_ref, hint_ref)
 
     run_selenium_task(send, worker)
     await update.message.reply_text("⏳ Job /create dimulai di background.")
@@ -55,8 +60,11 @@ async def cmd_resume(update, context: ContextTypes.DEFAULT_TYPE):
         # plain text: email/URL bisa mengandung karakter Markdown
         await context.bot.send_message(chat_id, text)
 
-    def worker(report, store_ref=store, mgr_ref=mgr, bridge_ref=bridge, hint_ref=email_hint):
-        _run_create_flow(report, store_ref, mgr_ref, bridge_ref, hint_ref)
+    def worker(report, bridge_ref=bridge, hint_ref=incomplete[0]):
+        bridge_ref._notify = lambda prompt, kind: report(
+            f"🔔 *Challenge* ({kind}):\n{prompt}\n\nBalas dengan mengetik jawabannya "
+            "di chat ini.")
+        _run_create_flow(report, store, mgr, bridge_ref, hint_ref)
 
     run_selenium_task(send, worker)
     await update.message.reply_text(f"⏳ Resume {incomplete[0]} dimulai.")

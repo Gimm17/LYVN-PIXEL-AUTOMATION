@@ -18,8 +18,12 @@ class BridgeRequest:
 
 
 class CaptchaBridge:
-    def __init__(self, timeout_seconds: int | float = 300):
+    def __init__(self, timeout_seconds: int | float = 300,
+                 notify=None):
+        """notify(prompt, kind): callable thread-safe yang mengirim prompt ke
+        Telegram SEBELUM thread Selenium memblokir (mis. report() dari common)."""
         self.timeout_seconds = timeout_seconds
+        self._notify = notify
         self._pending: BridgeRequest | None = None
         self._lock = threading.Lock()
 
@@ -28,6 +32,11 @@ class CaptchaBridge:
         req = BridgeRequest(prompt=prompt, kind=kind)
         with self._lock:
             self._pending = req
+        if self._notify:
+            try:
+                self._notify(prompt, kind)
+            except Exception:
+                pass  # notifikasi gagal tidak boleh mematikan flow utama
         req._event.wait(timeout=self.timeout_seconds)
         if not req._event.is_set():
             req.timed_out = True

@@ -74,8 +74,8 @@ OFFER_KEYWORDS = [
     "activate", "get started",
 ]
 CHECKOUT_URL_PATTERNS = [
-    "payments.google.com", "one.google.com/checkout", "one.google.com/offer",
-    "one.google.com/redeem", "partner-eft-onboard",
+    "payments.google.com", "one.google.com/checkout", "one.google.com/redeem",
+    "one.google.com/enrollment", "partner-eft-onboard",
     "store.google.com/subscriptions", "play.google.com/store/account",
 ]
 

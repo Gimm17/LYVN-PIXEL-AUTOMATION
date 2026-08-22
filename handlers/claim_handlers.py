@@ -38,6 +38,9 @@ async def cmd_claim(update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(chat_id, text)
 
     def worker(report):
+        bridge._notify = lambda prompt, kind: report(
+            f"🔔 *Challenge* ({kind}):\n{prompt}\n\nBalas dengan mengetik jawabannya "
+            "di chat ini.")
         _run_claim_flow(report, store, mgr, bridge, email, acc)
 
     run_selenium_task(send, worker)
@@ -113,8 +116,9 @@ async def on_text(update, context: ContextTypes.DEFAULT_TYPE):
     """Jawaban user untuk challenge aktif (nomor/OTP/kode captcha)."""
     bridge: CaptchaBridge | None = context.bot_data.get("bridge")
     if bridge and bridge.pending_kind:
-        ok = bridge.resolve((update.message.text or "").strip())
-        await update.message.reply_text("✅ Diterima." if ok else "Tidak ada challenge aktif.")
+        ok = bridge.resolve((update.effective_message.text or "").strip())
+        await update.effective_message.reply_text(
+            "✅ Diterima." if ok else "Tidak ada challenge aktif.")
 
 
 async def on_cancel(update, context: ContextTypes.DEFAULT_TYPE):

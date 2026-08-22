@@ -8,6 +8,12 @@ def test_checkout_url_matching():
     assert is_checkout_url("https://example.com/nothing") is False
 
 
+def test_offers_page_itself_is_not_checkout():
+    # regression: /offers TIDAK boleh dianggap URL checkout
+    import config
+    assert is_checkout_url(config.OFFERS_URL) is False
+
+
 def test_find_cta_candidates_by_keyword():
     class El:
         def __init__(self, text):
