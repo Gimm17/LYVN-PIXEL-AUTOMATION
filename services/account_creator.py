@@ -151,13 +151,13 @@ class AccountCreator:
         return True
 
     def _fill_username(self, username: str) -> bool:
-        self._type(config.SIGNUP_SELECTORS["username_input"], username)
+        typed = self._type(config.SIGNUP_SELECTORS["username_input"], username)
         _click(self.driver, config.SIGNUP_SELECTORS["next_button"])
         time.sleep(3)
         text = _safe_body(self.driver)["text"].lower()
         if "username" in text and ("taken" in text or "sudah digunakan" in text):
             return False  # caller bisa retry dengan hint baru
-        return True
+        return typed
 
     def _fill_password(self, password: str) -> bool:
         ok = self._type(config.SIGNUP_SELECTORS["password_input"], password)
@@ -190,6 +190,15 @@ class AccountCreator:
         return True
 
     def _handle_otp(self) -> bool:
+        body = _safe_body(self.driver)
+        skip = self.driver.find_elements(
+            "css selector", config.SIGNUP_SELECTORS["skip_button"])
+        kind = classify_page(body["text"], body["html"])
+        if kind != "otp" and skip:
+            # halaman tidak meminta OTP & bisa dilewati — jangan blokir 5 menit
+            skip[0].click(); time.sleep(2); return True
+        if kind != "otp":
+            return True   # tidak ada permintaan OTP di halaman ini
         answer = self._ask_via_bridge(
             "Google mengirim KODE OTP SMS. Ketik kode (6 digit):", kind="otp")
         if not answer:
