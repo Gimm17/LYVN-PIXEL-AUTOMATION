@@ -32,16 +32,17 @@ def totp_code(secret: str) -> str:
 
 def classify_page(page_text: str, page_html_snippet: str = "") -> str:
     """Klasifikasi challenge dari teks halaman. Urutan cek penting:
-    captcha → alert → phone → otp (kata 'code' juga muncul di halaman lain)."""
+    captcha → alert → otp → phone (halaman OTP SMS ID memuat 'kode' DAN 'nomor',
+    jadi otp wajib dicek sebelum phone)."""
     t = page_text.lower()
     if "recaptcha" in page_html_snippet or "robot" in t:
         return "captcha"
     if "was this you" in t or "new sign-in" in t or "aktivitas baru" in t:
         return "alert"
-    if "nomor" in t or ("phone" in t and ("verif" in t or "enter" in t)):
-        return "phone"
     if "kode" in t or ("code" in t and ("enter" in t or "verif" in t)):
         return "otp"
+    if "nomor" in t or ("phone" in t and ("verif" in t or "enter" in t)):
+        return "phone"
     return "none"
 
 
@@ -63,7 +64,8 @@ def approve_security_alert(driver) -> bool:
 
 def login(driver, email: str, password_bytes, totp_secret: str = "",
           bridge: CaptchaBridge | None = None) -> None:
-    """Login ke akun Google. password_bytes: bytearray (di-wipe pemanggil)."""
+    """Login ke akun Google. password_bytes: str | bytes | bytearray
+    (bila bytearray, di-wipe pemanggil setelah dipakai)."""
     if is_logged_in(driver):
         log.info("Sesi persisten aktif untuk %s — skip kredensial", email)
         return
@@ -76,7 +78,8 @@ def login(driver, email: str, password_bytes, totp_secret: str = "",
     time.sleep(3)
 
     pwd_el = _wait_for(driver, LOGIN_SELECTORS["password_input"])
-    pwd_el.send_keys(password_bytes.decode())
+    pwd_el.send_keys(password_bytes.decode() if not isinstance(password_bytes, str)
+                     else password_bytes)
     _click(driver, LOGIN_SELECTORS["password_next"])
     time.sleep(4)
 
