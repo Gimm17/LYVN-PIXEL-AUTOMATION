@@ -36,6 +36,32 @@ async def cmd_create(update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("⏳ Job /create dimulai di background.")
 
 
+@require_admin
+async def cmd_resume(update, context: ContextTypes.DEFAULT_TYPE):
+    """/resume — lanjutkan pendaftaran akun incomplete dari state terakhir."""
+    store = make_store()
+    mgr: ProxyManager = context.bot_data["proxy_mgr"]
+    incomplete = [e for e in store.list_emails()
+                  if (store.get(e) or {}).get("status") == "incomplete"]
+    if not incomplete:
+        await update.message.reply_text("Tidak ada akun incomplete.")
+        return
+    email_hint = incomplete[0].split("@")[0]
+    chat_id = update.effective_chat.id
+    bridge = CaptchaBridge(config.MANUAL_TIMEOUT_SECONDS)
+    context.bot_data["bridge"] = bridge
+
+    async def send(text):
+        # plain text: email/URL bisa mengandung karakter Markdown
+        await context.bot.send_message(chat_id, text)
+
+    def worker(report, store_ref=store, mgr_ref=mgr, bridge_ref=bridge, hint_ref=email_hint):
+        _run_create_flow(report, store_ref, mgr_ref, bridge_ref, hint_ref)
+
+    run_selenium_task(send, worker)
+    await update.message.reply_text(f"⏳ Resume {incomplete[0]} dimulai.")
+
+
 def _run_create_flow(report, store, mgr, bridge, username_hint):
     """Flow bersama untuk /create dan /resume (dipanggil dari thread Selenium)."""
     proxy = mgr.acquire(username_hint)

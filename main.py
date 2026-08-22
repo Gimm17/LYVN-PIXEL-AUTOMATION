@@ -34,6 +34,7 @@ def main():
     app.add_handler(CommandHandler("login", auth.cmd_login))
     app.add_handler(CommandHandler("accounts", auth.cmd_accounts))
     app.add_handler(CommandHandler("create", create.cmd_create))
+    app.add_handler(CommandHandler("resume", create.cmd_resume))
     app.add_handler(CommandHandler("claim", claim.cmd_claim))
     app.add_handler(CommandHandler("links", claim.cmd_links))
     app.add_handler(CommandHandler("status", claim.cmd_status))
