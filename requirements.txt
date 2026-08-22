@@ -1,0 +1,7 @@
+python-telegram-bot[job-queue]>=21.3
+undetected-chromedriver>=3.5.5
+selenium>=4.21.0
+pyotp>=2.9.0
+cryptography>=42.0.0
+requests>=2.31.0
+pytest>=8.0.0
