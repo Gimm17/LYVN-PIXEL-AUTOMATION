@@ -58,7 +58,30 @@ MANUAL_TIMEOUT_SECONDS = _env_int("MANUAL_TIMEOUT_SECONDS", 300)
 STEP_DELAY_RANGE = (1.5, 4.0)          # jeda humanized antar aksi
 RETRY_DELAY_RANGE = (15.0, 30.0)       # jeda antar attempt
 SESSION_TTL_SECONDS = _env_int("SESSION_TTL_SECONDS", 1800)
+MAX_BROWSER_WORKERS = _env_int("MAX_BROWSER_WORKERS", 1)
+DEBUG_ARTIFACT_RETENTION_DAYS = _env_int("DEBUG_ARTIFACT_RETENTION_DAYS", 7)
+PROXY_COOLDOWN_SECONDS = _env_int("PROXY_COOLDOWN_SECONDS", 90)
+PROXY_QUARANTINE_SECONDS = _env_int("PROXY_QUARANTINE_SECONDS", 300)
 PROXIES_FILE = ROOT / "proxies.txt"
+
+
+def validate_runtime_config() -> list[str]:
+    from cryptography.fernet import Fernet
+
+    errors = []
+    if not TELEGRAM_BOT_TOKEN:
+        errors.append("TELEGRAM_BOT_TOKEN wajib diisi")
+    if not ADMIN_USER_IDS:
+        errors.append("ADMIN_USER_IDS wajib berisi minimal satu admin")
+    try:
+        Fernet(ENCRYPTION_KEY.encode())
+    except Exception:
+        errors.append("ENCRYPTION_KEY wajib berupa Fernet key yang valid")
+    if not 1 <= MAX_BROWSER_WORKERS <= 4:
+        errors.append("MAX_BROWSER_WORKERS harus 1-4")
+    if not 1 <= DEBUG_ARTIFACT_RETENTION_DAYS <= 30:
+        errors.append("DEBUG_ARTIFACT_RETENTION_DAYS harus 1-30")
+    return errors
 
 # --- URL Google ---
 LOGIN_URL = "https://accounts.google.com/signin/v2/identifier"
