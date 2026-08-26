@@ -20,11 +20,19 @@ from urllib.parse import urlsplit
 
 import config
 from core.errors import AutomationError
+from selenium.common.exceptions import UnexpectedTagNameException
+from selenium.webdriver.support.ui import Select
 from services.browser_waits import click_first, wait_for_any, wait_for_transition
 
 log = logging.getLogger(__name__)
 
 _MAX_TRANSITIONS = 20
+_AUTHENTICATED_GOOGLE_HOSTS = frozenset({
+    "accounts.google.com",
+    "google.com",
+    "myaccount.google.com",
+    "www.google.com",
+})
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"\b(password|passwd|token|secret|api[_-]?key)(\s*[=:]\s*)"
     r'(?:"[^"]*"|\'[^\']*\'|[^\s,;]+)',
@@ -70,15 +78,50 @@ class SignupContext:
     completed_states: list[str] = field(default_factory=list)
     attempt_count: int = 1
 
+    def __post_init__(self) -> None:
+        for name in ("first_name", "last_name"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"{name} must be text")
+        for name in ("username", "email", "password"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} is required")
+        if "@" in self.username:
+            raise ValueError("username must be a local part")
+        if "@" not in self.email:
+            raise ValueError("email must be an address")
+        current_year = datetime.now(timezone.utc).year
+        if type(self.birth_year) is not int or not 1900 <= self.birth_year <= current_year:
+            raise ValueError("birth_year is invalid")
+        if type(self.birth_month) is not int or not 1 <= self.birth_month <= 12:
+            raise ValueError("birth_month is invalid")
+        if type(self.birth_day) is not int or not 1 <= self.birth_day <= 31:
+            raise ValueError("birth_day is invalid")
+        if not isinstance(self.expected_state, str) or self.expected_state not in {
+            state.value for state in SignupState
+        }:
+            raise ValueError("expected_state is invalid")
+        if not isinstance(self.last_url, str):
+            raise ValueError("last_url must be text")
+        if not isinstance(self.completed_states, list) or any(
+            not isinstance(state, str)
+            or state not in {candidate.value for candidate in SignupState}
+            for state in self.completed_states
+        ):
+            raise ValueError("completed_states is invalid")
+        if type(self.attempt_count) is not int or self.attempt_count < 1:
+            raise ValueError("attempt_count is invalid")
+
     def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, payload: dict) -> "SignupContext":
         values = dict(payload)
-        values["completed_states"] = list(
-            values.get("completed_states") or []
-        )
+        if values.get("completed_states") is None:
+            values["completed_states"] = []
+        elif isinstance(values["completed_states"], list):
+            values["completed_states"] = list(values["completed_states"])
         return cls(**values)
 
 
@@ -192,6 +235,11 @@ def _is_authenticated_completion(driver) -> bool:
     except Exception:
         return False
     if (
+        parsed.scheme.casefold() != "https"
+        or parsed.hostname not in _AUTHENTICATED_GOOGLE_HOSTS
+    ):
+        return False
+    if (
         parsed.hostname == "accounts.google.com"
         and "signup" in parsed.path.casefold()
     ):
@@ -199,8 +247,14 @@ def _is_authenticated_completion(driver) -> bool:
     return _has_visible_marker(driver, _STATE_MARKERS[SignupState.DONE])
 
 
-def _sanitize_message(message: str) -> str:
+def _sanitize_message(message: str, secrets=()) -> str:
     cleaned = " ".join(str(message).split())
+    for secret in sorted(
+        {str(secret) for secret in secrets if str(secret)},
+        key=len,
+        reverse=True,
+    ):
+        cleaned = cleaned.replace(secret, "[REDACTED]")
     cleaned = _SECRET_ASSIGNMENT_RE.sub(r"\1\2[REDACTED]", cleaned)
     return cleaned[:500] or "Signup failed."
 
@@ -220,12 +274,13 @@ class AccountCreator:
         if email_hint:
             hinted_email = _email_for_hint(email_hint)
             existing = self.store.get(hinted_email)
-            if (
-                existing
-                and existing.get("status") == "incomplete"
-                and isinstance(existing.get("signup_context"), dict)
-            ):
-                return self.resume(hinted_email)
+            if existing:
+                if existing.get("status") == "incomplete":
+                    return self.resume(hinted_email)
+                raise AutomationError(
+                    "ACCOUNT_ALREADY_EXISTS",
+                    "An account already exists for this email.",
+                )
             return self._start_with_username(hinted_email.split("@", 1)[0])
         return self.start()
 
@@ -263,18 +318,23 @@ class AccountCreator:
                 "No incomplete signup context exists for this account.",
             )
         payload = record.get("signup_context")
-        if not isinstance(payload, dict):
-            raise AutomationError(
-                "SIGNUP_CONTEXT_MISSING",
-                "No incomplete signup context exists for this account.",
-            )
         try:
+            if not isinstance(payload, dict):
+                raise ValueError("signup_context must be an object")
             context = SignupContext.from_dict(payload)
+            if context.email != email:
+                raise ValueError("signup context email does not match account key")
         except (TypeError, ValueError) as error:
-            raise AutomationError(
+            automation_error = AutomationError(
                 "SIGNUP_CONTEXT_INVALID",
                 "The saved signup context is invalid.",
-            ) from error
+            )
+            self._persist_invalid_context_failure(
+                email,
+                payload,
+                automation_error,
+            )
+            raise automation_error from error
         context.attempt_count += 1
         self._persist_context(context, status="incomplete")
         try:
@@ -304,8 +364,40 @@ class AccountCreator:
             status="incomplete",
             signup_state=context.expected_state,
             last_error_code=error.code,
-            last_error_message=_sanitize_message(error.public_message),
+            last_error_message=_sanitize_message(
+                error.public_message,
+                _known_context_secrets(context),
+            ),
             last_error_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    def _persist_invalid_context_failure(
+        self,
+        email: str,
+        payload,
+        error: AutomationError,
+    ) -> None:
+        saved_context = dict(payload) if isinstance(payload, dict) else {}
+        try:
+            saved_context["last_url"] = self.driver.current_url
+        except Exception:
+            pass
+        expected_state = saved_context.get("expected_state")
+        if expected_state not in {state.value for state in SignupState}:
+            expected_state = SignupState.FAILED.value
+        self.store.upsert(
+            email,
+            {
+                "status": "incomplete",
+                "signup_context": saved_context,
+                "signup_state": expected_state,
+                "last_error_code": error.code,
+                "last_error_message": _sanitize_message(
+                    error.public_message,
+                    _known_mapping_secrets(saved_context),
+                ),
+                "last_error_at": datetime.now(timezone.utc).isoformat(),
+            },
         )
 
     def _run_page_driven(self, context: SignupContext) -> dict:
@@ -313,22 +405,7 @@ class AccountCreator:
             self._check_cancelled()
             state = classify_signup_page(self.driver)
             if state == SignupState.DONE:
-                if not _is_authenticated_completion(self.driver):
-                    raise AutomationError(
-                        "SIGNUP_SUCCESS_UNVERIFIED",
-                        "Google account creation could not be verified.",
-                    )
-                self._persist_context(
-                    context,
-                    status="created",
-                    password=context.password,
-                    signup_state=SignupState.DONE.value,
-                )
-                return {
-                    "email": context.email,
-                    "state": SignupState.DONE.value,
-                    "status": "created",
-                }
+                return self._complete(context)
             if state is None:
                 if SignupState.RECOVERY_OPTIONAL.value in context.completed_states:
                     raise AutomationError(
@@ -358,10 +435,31 @@ class AccountCreator:
             context.last_url = self.driver.current_url
             self._persist_context(context, status="incomplete")
 
+        self._check_cancelled()
+        if classify_signup_page(self.driver) == SignupState.DONE:
+            return self._complete(context)
         raise AutomationError(
             "SIGNUP_TRANSITION_LIMIT",
             "The signup flow exceeded its transition limit.",
         )
+
+    def _complete(self, context: SignupContext) -> dict:
+        if not _is_authenticated_completion(self.driver):
+            raise AutomationError(
+                "SIGNUP_SUCCESS_UNVERIFIED",
+                "Google account creation could not be verified.",
+            )
+        self._persist_context(
+            context,
+            status="created",
+            password=context.password,
+            signup_state=SignupState.DONE.value,
+        )
+        return {
+            "email": context.email,
+            "state": SignupState.DONE.value,
+            "status": "created",
+        }
 
     def _check_cancelled(self) -> None:
         check = getattr(self.bridge, "raise_if_cancelled", None)
@@ -376,9 +474,9 @@ class AccountCreator:
             self._type_field("last_name", context.last_name)
         elif state == SignupState.BIRTH_GENDER:
             self._type_field("birth_day", str(context.birth_day))
-            self._type_field("birth_month", str(context.birth_month))
+            self._select_field("birth_month", value=str(context.birth_month))
             self._type_field("birth_year", str(context.birth_year))
-            self._type_field("gender", "1")
+            self._select_field("gender", index=1)
         elif state == SignupState.GMAIL_CHOICE:
             return self._click_if_it_transitions(
                 config.SIGNUP_SELECTORS["gmail_radio_create"]
@@ -399,11 +497,14 @@ class AccountCreator:
             )
             self._type_field("otp", answer)
         elif state == SignupState.RECOVERY_OPTIONAL:
-            return self._click_if_it_transitions(
+            return click_first(
+                self.driver,
                 (
                     config.SIGNUP_SELECTORS["skip_button"],
                     config.SIGNUP_SELECTORS["yes_enroll"],
-                )
+                ),
+                timeout=0,
+                required=False,
             )
         else:
             raise AutomationError(
@@ -437,6 +538,31 @@ class AccountCreator:
         element.clear()
         element.send_keys(value)
         return True
+
+    def _select_field(
+        self,
+        logical_name: str,
+        *,
+        value: str | None = None,
+        index: int | None = None,
+    ) -> None:
+        element = wait_for_any(
+            self.driver,
+            _FIELD_SELECTORS[logical_name],
+            timeout=0,
+        )
+        try:
+            select = Select(element)
+        except (AttributeError, UnexpectedTagNameException):
+            # Lightweight scripted drivers model all controls as recording
+            # inputs; retaining this fallback keeps tests Selenium-independent.
+            element.clear()
+            element.send_keys(value if value is not None else str(index))
+            return
+        if value is not None:
+            select.select_by_value(value)
+        elif index is not None:
+            select.select_by_index(index)
 
     def _click_if_it_transitions(self, selectors) -> bool:
         previous_url = self.driver.current_url
@@ -489,3 +615,16 @@ def _email_for_hint(email_hint: str) -> str:
     value = str(email_hint).strip()
     local_part = value.split("@", 1)[0]
     return f"{local_part}@gmail.com"
+
+
+def _known_context_secrets(context: SignupContext) -> list[str]:
+    return _known_mapping_secrets(context.to_dict())
+
+
+def _known_mapping_secrets(payload: dict) -> list[str]:
+    return [
+        str(value)
+        for name, value in payload.items()
+        if any(label in name.casefold() for label in ("password", "secret", "token"))
+        and value
+    ]

@@ -126,6 +126,95 @@ def test_resume_rejects_malformed_persisted_context(repository, bridge):
         AccountCreator(driver, repository, bridge).resume("saved@gmail.com")
 
     assert exc_info.value.code == "SIGNUP_CONTEXT_INVALID"
+    saved = repository.get("saved@gmail.com")
+    assert saved["status"] == "incomplete"
+    assert saved["last_error_code"] == "SIGNUP_CONTEXT_INVALID"
+
+
+@pytest.mark.parametrize(("field_name", "invalid_value"), [
+    ("birth_year", "1995"),
+    ("birth_month", 13),
+    ("birth_day", 0),
+    ("username", ""),
+    ("username", "saved@gmail.com"),
+    ("email", ""),
+    ("password", ""),
+    ("completed_states", "names"),
+    ("attempt_count", 0),
+])
+def test_resume_persists_invalid_context_failure(
+    repository, bridge, field_name, invalid_value
+):
+    payload = {
+        "first_name": "Budi",
+        "last_name": "Santoso",
+        "birth_year": 1995,
+        "birth_month": 4,
+        "birth_day": 12,
+        "username": "saved",
+        "email": "saved@gmail.com",
+        "password": "ExistingPass1!",
+        "expected_state": "username_pick",
+        "last_url": "https://accounts.google.com/signup/username",
+        "completed_states": [],
+        "attempt_count": 1,
+    }
+    payload[field_name] = invalid_value
+    repository.upsert("saved@gmail.com", {
+        "status": "incomplete",
+        "signup_context": payload,
+    })
+    driver = ScriptedSignupDriver([
+        (
+            "https://accounts.google.com/signup/username",
+            "input[name=Username]",
+        )
+    ])
+
+    with pytest.raises(AutomationError) as exc_info:
+        AccountCreator(driver, repository, bridge).resume("saved@gmail.com")
+
+    assert exc_info.value.code == "SIGNUP_CONTEXT_INVALID"
+    saved = repository.get("saved@gmail.com")
+    assert saved["status"] == "incomplete"
+    assert saved["last_error_code"] == "SIGNUP_CONTEXT_INVALID"
+    assert "ExistingPass1!" not in saved["last_error_message"]
+
+
+def test_resume_rejects_context_email_mismatch_under_requested_key(
+    repository, bridge
+):
+    repository.upsert("saved@gmail.com", {
+        "status": "incomplete",
+        "signup_context": {
+            "first_name": "Budi",
+            "last_name": "Santoso",
+            "birth_year": 1995,
+            "birth_month": 4,
+            "birth_day": 12,
+            "username": "other",
+            "email": "other@gmail.com",
+            "password": "ExistingPass1!",
+            "expected_state": "username_pick",
+            "last_url": "https://accounts.google.com/signup/username",
+            "completed_states": [],
+            "attempt_count": 1,
+        },
+    })
+    driver = ScriptedSignupDriver([
+        (
+            "https://accounts.google.com/signup/username",
+            "input[name=Username]",
+        )
+    ])
+
+    with pytest.raises(AutomationError) as exc_info:
+        AccountCreator(driver, repository, bridge).resume("saved@gmail.com")
+
+    assert exc_info.value.code == "SIGNUP_CONTEXT_INVALID"
+    assert repository.list_emails() == ["saved@gmail.com"]
+    saved = repository.get("saved@gmail.com")
+    assert saved["last_error_code"] == "SIGNUP_CONTEXT_INVALID"
 
 
 def test_username_format():

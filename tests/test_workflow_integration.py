@@ -159,6 +159,21 @@ def test_account_marker_inside_signup_is_not_authenticated(repository, bridge):
     assert repository.get("saved@gmail.com")["status"] == "incomplete"
 
 
+def test_account_marker_on_external_hostname_is_not_authenticated(
+    repository, bridge
+):
+    _seed_incomplete(repository)
+    driver = ScriptedSignupDriver([
+        ("https://attacker.example/finished", "account-marker")
+    ])
+
+    with pytest.raises(AutomationError) as exc_info:
+        AccountCreator(driver, repository, bridge).resume("saved@gmail.com")
+
+    assert exc_info.value.code == "SIGNUP_SUCCESS_UNVERIFIED"
+    assert repository.get("saved@gmail.com")["status"] == "incomplete"
+
+
 def test_automation_failure_is_persisted_with_sanitized_message(repository):
     _seed_incomplete(repository, expected_state="username_pick")
 
@@ -187,6 +202,33 @@ def test_automation_failure_is_persisted_with_sanitized_message(repository):
     assert saved["last_error_message"] == "password=[REDACTED] was rejected"
     assert saved["last_error_at"].endswith("+00:00")
     assert saved["signup_context"]["last_url"] == driver.current_url
+
+
+def test_failure_redacts_unlabelled_persisted_password(repository):
+    _seed_incomplete(repository, expected_state="username_pick")
+
+    class SecretLeakingBridge(FakeBridge):
+        def raise_if_cancelled(self):
+            raise AutomationError(
+                "UPSTREAM_FAILURE",
+                "credential ExistingPass1! was rejected",
+            )
+
+    driver = ScriptedSignupDriver([
+        (
+            "https://accounts.google.com/signup/username",
+            "input[name=Username]",
+        )
+    ])
+
+    with pytest.raises(AutomationError):
+        AccountCreator(driver, repository, SecretLeakingBridge()).resume(
+            "saved@gmail.com"
+        )
+
+    saved = repository.get("saved@gmail.com")
+    assert saved["last_error_message"] == "credential [REDACTED] was rejected"
+    assert "ExistingPass1!" not in saved["last_error_message"]
 
 
 def test_start_persists_structured_navigation_failure(repository, bridge):
@@ -282,3 +324,175 @@ def test_legacy_run_entrypoint_persists_local_part_for_new_hint(
     assert driver.typed_into("username") == "saved"
     saved_context = repository.get("saved@gmail.com")["signup_context"]
     assert saved_context["username"] == "saved"
+
+
+def test_run_rejects_created_account_hint_without_overwriting(repository, bridge):
+    original = {
+        "status": "created",
+        "password": "OriginalPass1!",
+        "signup_context": {
+            "first_name": "Original",
+            "last_name": "Owner",
+            "birth_year": 1990,
+            "birth_month": 2,
+            "birth_day": 3,
+            "username": "saved",
+            "email": "saved@gmail.com",
+            "password": "OriginalPass1!",
+            "expected_state": "done",
+            "last_url": "https://myaccount.google.com/",
+            "completed_states": ["password"],
+            "attempt_count": 1,
+        },
+    }
+    repository.upsert("saved@gmail.com", original)
+    driver = ScriptedSignupDriver([
+        (
+            "https://accounts.google.com/signup/username",
+            "input[name=Username]",
+        ),
+        ("https://myaccount.google.com/", "account-marker"),
+    ])
+
+    with pytest.raises(AutomationError) as exc_info:
+        AccountCreator(driver, repository, bridge).run(
+            email_hint="saved@gmail.com"
+        )
+
+    assert exc_info.value.code == "ACCOUNT_ALREADY_EXISTS"
+    assert repository.get("saved@gmail.com") == original
+    assert driver.typed == {}
+
+
+def test_birth_handler_uses_selenium_select_controls(
+    repository, bridge, monkeypatch
+):
+    _seed_incomplete(repository, expected_state="birth_gender")
+
+    class SelectElement:
+        tag_name = "select"
+
+        def __init__(self):
+            self.selected_value = None
+            self.selected_index = None
+
+        def clear(self):
+            raise AssertionError("select controls must not be cleared")
+
+        def send_keys(self, value):
+            raise AssertionError("select controls must not use send_keys")
+
+    class RecordingSelect:
+        def __init__(self, element):
+            self.element = element
+
+        def select_by_value(self, value):
+            self.element.selected_value = str(value)
+
+        def select_by_index(self, index):
+            self.element.selected_index = index
+
+    month = SelectElement()
+    gender = SelectElement()
+
+    class SelectDriver(ScriptedSignupDriver):
+        def find_elements(self, by, selector):
+            if self.marker == "input[name=day]":
+                if selector == "select[name=month]":
+                    return [month]
+                if selector == "select[name=gender]":
+                    return [gender]
+            return super().find_elements(by, selector)
+
+    monkeypatch.setattr(
+        "services.account_creator.Select", RecordingSelect, raising=False
+    )
+    driver = SelectDriver([
+        ("https://accounts.google.com/signup/birth", "input[name=day]"),
+        ("https://myaccount.google.com/", "account-marker"),
+    ])
+
+    result = AccountCreator(driver, repository, bridge).resume("saved@gmail.com")
+
+    assert result["status"] == "created"
+    assert month.selected_value == "4"
+    assert gender.selected_index == 1
+
+
+def test_delayed_recovery_transition_does_not_trigger_second_action(
+    repository, bridge
+):
+    _seed_incomplete(repository, expected_state="recovery_optional")
+
+    class SkipElement:
+        def __init__(self, driver):
+            self.driver = driver
+
+        def click(self):
+            self.driver.skip_clicks += 1
+            self.driver.submitted = True
+
+    class DelayedRecoveryDriver(ScriptedSignupDriver):
+        def __init__(self, pages):
+            super().__init__(pages)
+            self.transition_timeout = 0.2
+            self.skip_clicks = 0
+            self.broad_actions = 0
+            self.submitted = False
+            self.transition_checks = 0
+            self.skip_element = SkipElement(self)
+
+        def find_elements(self, by, selector):
+            if self.index == 0 and selector == "span.skip":
+                return [self.skip_element]
+            if (
+                self.index == 0
+                and selector == "recovery-optional"
+                and self.submitted
+            ):
+                self.transition_checks += 1
+                if self.transition_checks >= 4:
+                    self.index = 1
+                    self.current_url = self.pages[1][0]
+                    return []
+            return super().find_elements(by, selector)
+
+        def advance(self):
+            self.broad_actions += 1
+            super().advance()
+
+    driver = DelayedRecoveryDriver([
+        (
+            "https://accounts.google.com/signup/recovery",
+            "recovery-optional",
+        ),
+        ("https://myaccount.google.com/", "account-marker"),
+    ])
+
+    result = AccountCreator(driver, repository, bridge).resume("saved@gmail.com")
+
+    assert result["status"] == "created"
+    assert driver.skip_clicks == 1
+    assert driver.broad_actions == 0
+
+
+def test_twentieth_state_action_may_transition_to_done(repository, bridge):
+    _seed_incomplete(repository, expected_state="username_pick")
+    pages = [
+        (
+            f"https://accounts.google.com/signup/step-{index}",
+            (
+                "input[name=Username]"
+                if index % 2 == 0
+                else "input[name=Passwd]"
+            ),
+        )
+        for index in range(20)
+    ]
+    pages.append(("https://myaccount.google.com/", "account-marker"))
+    driver = ScriptedSignupDriver(pages)
+
+    result = AccountCreator(driver, repository, bridge).resume("saved@gmail.com")
+
+    assert result["status"] == "created"
+    assert driver.index == 20
