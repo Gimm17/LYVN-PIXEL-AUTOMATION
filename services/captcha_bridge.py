@@ -54,15 +54,18 @@ class CaptchaBridge:
             kind,
             prompt,
             screenshot_path=screenshot_path,
+            _on_published=self._set_active,
         )
-        with self._lock:
-            self._active = request
         try:
             return request.wait()
         finally:
             with self._lock:
                 if self._active is request:
                     self._active = None
+
+    def _set_active(self, request: BridgeRequest) -> None:
+        with self._lock:
+            self._active = request
 
     def resolve(self, answer: str) -> bool:
         with self._lock:

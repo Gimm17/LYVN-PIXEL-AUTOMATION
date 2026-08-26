@@ -198,3 +198,49 @@ def test_begin_does_not_publish_request_before_job_is_waiting():
     context.allow_waiting.set()
     begin.join(timeout=1)
     assert registry.pending_for_owner(10, 20) is not None
+
+
+def test_concurrent_begin_allows_exactly_one_request_per_job():
+    class BlockingJobContext:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.wait_calls = 0
+            self.first_entered = threading.Event()
+            self.release_first = threading.Event()
+
+        def set_waiting_input(self, waiting=True):
+            if not waiting:
+                return
+            with self.lock:
+                self.wait_calls += 1
+                call_number = self.wait_calls
+            if call_number == 1:
+                self.first_entered.set()
+                assert self.release_first.wait(timeout=1)
+
+    context = BlockingJobContext()
+    registry = BridgeRegistry(timeout_seconds=1)
+    registry.register("job-1", 10, 20, job_context=context)
+    successes = []
+    errors = []
+
+    def start(prompt):
+        try:
+            successes.append(registry.begin("job-1", "otp", prompt))
+        except AutomationError as error:
+            errors.append(error)
+
+    first = threading.Thread(target=start, args=("First",), daemon=True)
+    second = threading.Thread(target=start, args=("Second",), daemon=True)
+    first.start()
+    assert context.first_entered.wait(timeout=1)
+    second.start()
+    second.join(timeout=1)
+    assert not second.is_alive()
+    context.release_first.set()
+    first.join(timeout=1)
+
+    assert len(successes) == 1
+    assert [error.code for error in errors] == ["CHALLENGE_ALREADY_PENDING"]
+    assert context.wait_calls == 1
+    assert registry.pending_for_owner(10, 20) is successes[0]

@@ -45,10 +45,11 @@ class BridgeRequest:
     created_at: float = field(default_factory=monotonic)
     _event: threading.Event = field(default_factory=threading.Event, repr=False)
     _registry: BridgeRegistry | None = field(default=None, repr=False)
+    _published: bool = field(default=False, repr=False)
 
     @property
     def is_pending(self) -> bool:
-        return not self._event.is_set()
+        return self._published and not self._event.is_set()
 
     def wait(self) -> BridgeRequest:
         if not self._event.wait(timeout=self.timeout_seconds):
@@ -111,6 +112,7 @@ class BridgeRegistry:
         prompt: str,
         *,
         screenshot_path: str | Path | None = None,
+        _on_published: Callable[[BridgeRequest], object] | None = None,
     ) -> BridgeRequest:
         normalized_kind = kind.strip().lower()
         path = Path(screenshot_path) if screenshot_path is not None else None
@@ -139,16 +141,34 @@ class BridgeRegistry:
                 screenshot_path=path,
                 _registry=self,
             )
-
-        self._set_waiting(job_id, registration, True)
-        with self._lock:
-            if self._registrations.get(job_id) is not registration:
-                self._set_waiting(job_id, registration, False, best_effort=True)
-                raise AutomationError(
-                    "BRIDGE_JOB_NOT_REGISTERED",
-                    "Challenge bridge is not registered for this job.",
-                )
+            # Reserving the job slot with the request makes concurrent begin()
+            # calls fail before either can overwrite the other.
             self._pending[job_id] = request
+
+        try:
+            self._set_waiting(job_id, registration, True)
+        except BaseException:
+            with self._lock:
+                if self._pending.get(job_id) is request:
+                    self._pending.pop(job_id, None)
+            raise
+
+        with self._lock:
+            publish = (
+                self._registrations.get(job_id) is registration
+                and self._pending.get(job_id) is request
+            )
+            if publish:
+                request._published = True
+        if not publish:
+            self._set_waiting(job_id, registration, False, best_effort=True)
+            raise AutomationError(
+                "BRIDGE_JOB_NOT_REGISTERED",
+                "Challenge bridge is not registered for this job.",
+            )
+
+        if _on_published is not None:
+            _on_published(request)
 
         notifier = self.notifier
         if notifier is not None:
@@ -178,7 +198,7 @@ class BridgeRegistry:
         with self._lock:
             registration = self._authorized_registration(job_id, chat_id, user_id)
             request = self._pending.get(job_id)
-            if registration is None or request is None:
+            if registration is None or request is None or not request._published:
                 return False
             normalized_answer = _validate_answer(request.kind, answer)
             self._set_waiting(job_id, registration, False)
@@ -191,7 +211,7 @@ class BridgeRegistry:
         with self._lock:
             registration = self._authorized_registration(job_id, chat_id, user_id)
             request = self._pending.get(job_id)
-            if registration is None or request is None:
+            if registration is None or request is None or not request._published:
                 return False
             self._set_waiting(job_id, registration, False)
             self._pending.pop(job_id, None)
@@ -204,7 +224,9 @@ class BridgeRegistry:
             owned = (
                 request
                 for request in self._pending.values()
-                if request.chat_id == chat_id and request.user_id == user_id
+                if request._published
+                and request.chat_id == chat_id
+                and request.user_id == user_id
             )
             return min(owned, key=lambda request: request.created_at, default=None)
 

@@ -91,6 +91,19 @@ def test_is_authorized_handles_missing_user(monkeypatch):
     assert is_authorized(update) is False
 
 
+def test_empty_admin_configuration_fails_closed(monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", set())
+    update = fake_text_update(user_id=20, chat_id=10, text="/status")
+    handler = AsyncMock()
+    wrapped = require_admin(handler)
+
+    assert is_authorized(update) is False
+    asyncio.run(wrapped(update, fake_context()))
+
+    handler.assert_not_awaited()
+    update.effective_message.reply_text.assert_awaited_once_with("⛔ Bukan admin.")
+
+
 def test_challenge_keyboard_targets_specific_job():
     markup = challenge_keyboard("job-1")
 

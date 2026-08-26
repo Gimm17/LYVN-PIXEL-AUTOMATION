@@ -93,3 +93,19 @@ def test_legacy_notifier_assignment_remains_compatible():
     bridge.request("Complete CAPTCHA", kind="captcha")
 
     assert notices == [("Complete CAPTCHA", "captcha")]
+
+
+def test_immediate_notifier_can_resolve_published_request():
+    outcomes = []
+    bridge = None
+
+    def notify(prompt, kind):
+        outcomes.append(bridge.resolve("123456"))
+
+    bridge = CaptchaBridge(timeout_seconds=0.05, notify=notify)
+
+    request = bridge.request("OTP", kind="otp")
+
+    assert outcomes == [True]
+    assert request.answer == "123456"
+    assert request.timed_out is False

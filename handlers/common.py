@@ -12,7 +12,7 @@ def is_authorized(update) -> bool:
     user_id = getattr(user, "id", None)
     if user_id is None:
         return False
-    return not config.ADMIN_USER_IDS or user_id in config.ADMIN_USER_IDS
+    return bool(config.ADMIN_USER_IDS and user_id in config.ADMIN_USER_IDS)
 
 
 def require_admin(fn):
