@@ -163,34 +163,47 @@ class AccountRepository:
             conn.close()
 
     def migrate_legacy_json(self, legacy_path: Path) -> int:
-        """Import a legacy AccountStore once, then rename it to a backup file."""
+        """Back up and import a legacy AccountStore exactly once."""
         legacy_path = Path(legacy_path)
         if self._is_legacy_migrated():
             return 0
         if not legacy_path.exists():
             return 0
 
-        legacy_accounts = AccountStore(legacy_path, self._key_b64)._load()
-        if not isinstance(legacy_accounts, dict):
-            raise RuntimeError("Gagal migrasi legacy store: data bukan object")
+        backup_path = legacy_path.with_name(f"{legacy_path.name}.migrated.bak")
+        if backup_path.exists():
+            raise FileExistsError(f"Backup migrasi sudah ada: {backup_path}")
 
-        with self._write_transaction() as conn:
-            migrated = conn.execute(
-                "SELECT 1 FROM metadata WHERE key = ?",
-                ("legacy_json_migrated",),
-            ).fetchone()
-            if migrated:
-                return 0
+        moved_to_backup = False
+        try:
+            legacy_path.replace(backup_path)
+            moved_to_backup = True
 
-            for email, fields in legacy_accounts.items():
-                self._upsert_in_transaction(conn, email, fields)
+            legacy_accounts = AccountStore(backup_path, self._key_b64)._load()
+            if not isinstance(legacy_accounts, dict):
+                raise RuntimeError("Gagal migrasi legacy store: data bukan object")
 
-            conn.execute(
-                "INSERT INTO metadata (key, value) VALUES (?, ?)",
-                ("legacy_json_migrated", self._timestamp()),
-            )
+            with self._write_transaction() as conn:
+                migrated = conn.execute(
+                    "SELECT 1 FROM metadata WHERE key = ?",
+                    ("legacy_json_migrated",),
+                ).fetchone()
+                if not migrated:
+                    for email, fields in legacy_accounts.items():
+                        self._upsert_in_transaction(conn, email, fields)
 
-        legacy_path.rename(legacy_path.with_name(f"{legacy_path.name}.migrated.bak"))
+                    conn.execute(
+                        "INSERT INTO metadata (key, value) VALUES (?, ?)",
+                        ("legacy_json_migrated", self._timestamp()),
+                    )
+        except Exception:
+            if moved_to_backup and backup_path.exists():
+                backup_path.replace(legacy_path)
+            raise
+
+        if migrated:
+            backup_path.replace(legacy_path)
+            return 0
         return len(legacy_accounts)
 
     def _is_legacy_migrated(self) -> bool:

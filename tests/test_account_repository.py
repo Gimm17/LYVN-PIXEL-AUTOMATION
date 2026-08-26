@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import sqlite3
+from pathlib import Path
 
 from cryptography.fernet import Fernet
 import pytest
@@ -100,3 +101,34 @@ def test_failed_migration_leaves_legacy_file_untouched(tmp_path):
         repository.migrate_legacy_json(legacy)
 
     assert legacy.read_bytes() == b"not-fernet"
+
+
+def test_failed_legacy_backup_move_leaves_database_and_source_unchanged(
+    tmp_path, monkeypatch
+):
+    key = Fernet.generate_key().decode()
+    legacy = tmp_path / "accounts.json"
+    backup = tmp_path / "accounts.json.migrated.bak"
+    AccountStore(legacy, key).upsert("old@example.com", {"password": "pw"})
+    original_contents = legacy.read_bytes()
+    repository = AccountRepository(tmp_path / "accounts.db", key)
+    real_replace = Path.replace
+
+    def fail_initial_backup_move(source, target):
+        if source == legacy and Path(target) == backup:
+            raise OSError("backup path is unavailable")
+        return real_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_initial_backup_move)
+
+    with pytest.raises(OSError, match="backup path is unavailable"):
+        repository.migrate_legacy_json(legacy)
+
+    assert legacy.read_bytes() == original_contents
+    assert not backup.exists()
+    assert repository.get("old@example.com") is None
+    with sqlite3.connect(tmp_path / "accounts.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM accounts").fetchone() == (0,)
+        assert conn.execute(
+            "SELECT value FROM metadata WHERE key = ?", ("legacy_json_migrated",)
+        ).fetchone() is None
