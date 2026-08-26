@@ -119,6 +119,78 @@ def test_network_error_url_has_structured_error():
     assert exc_info.value.retryable is True
 
 
+class _DelayedChallengeElement:
+    def __init__(self, driver):
+        self.driver = driver
+        self.values = []
+
+    def clear(self):
+        pass
+
+    def send_keys(self, value):
+        self.values.append(value)
+        if value == "\ue007":
+            self.driver.submitted = True
+
+
+class _DelayedChallengeDriver(FakeDriver):
+    def __init__(self, kind: str, body: str):
+        super().__init__(
+            url=f"https://accounts.google.com/challenge/{kind}",
+            body=body,
+        )
+        selector_group = gl.config.SIGNUP_SELECTORS[f"{kind}_input"]
+        self.active_selector = selector_group.split(",")[0].strip()
+        self.element = _DelayedChallengeElement(self)
+        self.submitted = False
+        self.transition_checks = 0
+
+    def find_elements(self, by, selector):
+        if selector != self.active_selector:
+            return []
+        if not self.submitted:
+            return [self.element]
+        self.transition_checks += 1
+        if self.transition_checks < 6:
+            return [self.element]
+        self.body = "Continue"
+        return []
+
+
+class _AnsweringBridge:
+    def __init__(self, answer: str):
+        self.answer = answer
+        self.requests = []
+
+    def request(self, prompt: str, kind: str):
+        self.requests.append(kind)
+        return SimpleNamespace(
+            timed_out=False,
+            cancelled=False,
+            answer=self.answer,
+        )
+
+
+def test_delayed_otp_transition_does_not_repeat_operator_prompt():
+    driver = _DelayedChallengeDriver("otp", "Enter the code")
+    bridge = _AnsweringBridge("123456")
+
+    gl.resolve_challenges(driver, bridge=bridge, headless=False)
+
+    assert bridge.requests == ["otp"]
+    assert driver.element.values == ["123456", "\ue007"]
+
+
+def test_delayed_phone_transition_does_not_repeat_operator_prompt():
+    driver = _DelayedChallengeDriver("phone", "Enter your phone number")
+    bridge = _AnsweringBridge("+62 81234567890")
+
+    gl.resolve_challenges(driver, bridge=bridge, headless=False)
+
+    assert bridge.requests == ["phone"]
+    assert driver.element.values == ["+62 81234567890", "\ue007"]
+
+
 class _LoginDriver(FakeDriver):
     def get(self, url):
         self.current_url = url

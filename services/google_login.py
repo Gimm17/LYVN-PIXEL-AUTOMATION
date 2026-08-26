@@ -248,12 +248,26 @@ def resolve_challenges(
                 "CHALLENGE_TIMEOUT",
                 "Challenge Google tidak diselesaikan sebelum batas waktu.",
             )
-        el = _wait_for(driver, config.SIGNUP_SELECTORS.get(
-            f"{kind}_input", LOGIN_SELECTORS["totp_input"]))
+        challenge_selector = config.SIGNUP_SELECTORS.get(
+            f"{kind}_input", LOGIN_SELECTORS["totp_input"])
+        el = _wait_for(driver, challenge_selector)
         el.clear()
         el.send_keys(req.answer)
+        previous_url = getattr(driver, "current_url", "")
         from selenium.webdriver.common.keys import Keys
         el.send_keys(Keys.ENTER)
+        next_markers = [
+            config.SIGNUP_SELECTORS[f"{next_kind}_input"]
+            for next_kind in ("phone", "otp")
+            if next_kind != kind
+        ]
+        wait_for_transition(
+            driver,
+            previous_url,
+            next_markers,
+            timeout=10.0,
+            disappear_markers=challenge_selector,
+        )
     raise AutomationError(
         "LOGIN_STATE_UNKNOWN",
         "Status login Google tidak dapat dipastikan.",

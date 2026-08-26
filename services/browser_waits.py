@@ -77,9 +77,12 @@ def wait_for_transition(
     previous_url: str,
     markers: str | Iterable[str],
     timeout: float,
+    *,
+    disappear_markers: str | Iterable[str] = (),
 ) -> bool:
-    """Wait for either URL navigation or any supplied CSS marker to appear."""
+    """Wait for navigation, a new marker, or prior markers to disappear."""
     candidates = normalize_selectors(markers)
+    disappearing = normalize_selectors(disappear_markers)
     deadline = time.monotonic() + max(0.0, timeout)
     while True:
         try:
@@ -93,6 +96,18 @@ def wait_for_transition(
                     return True
             except Exception:
                 continue
+        if disappearing:
+            all_gone = True
+            for selector in disappearing:
+                try:
+                    if driver.find_elements("css selector", selector):
+                        all_gone = False
+                        break
+                except Exception:
+                    all_gone = False
+                    break
+            if all_gone:
+                return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
