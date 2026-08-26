@@ -76,22 +76,56 @@ async def post_init(application):
             f"Gunakan /answer {notice.job_id} value atau tombol batal."
         )
         if notice.screenshot_path is not None:
-            with notice.screenshot_path.open("rb") as screenshot:
-                await application.bot.send_photo(
-                    notice.chat_id,
-                    photo=screenshot,
-                    caption=text,
-                    reply_markup=ui.challenge_keyboard(notice.job_id),
-                )
-        else:
-            await application.bot.send_message(
+            try:
+                with notice.screenshot_path.open("rb") as screenshot:
+                    await application.bot.send_photo(
+                        notice.chat_id,
+                        photo=screenshot,
+                        caption=text,
+                        reply_markup=ui.challenge_keyboard(notice.job_id),
+                    )
+                return
+            except Exception:
+                pass
+        await application.bot.send_message(
+            notice.chat_id,
+            text,
+            reply_markup=ui.challenge_keyboard(notice.job_id),
+        )
+
+    def cancel_failed_notice(notice: ChallengeNotice) -> None:
+        logging.getLogger(__name__).warning(
+            "challenge notification failed job_id=%s",
+            notice.job_id,
+        )
+        try:
+            services.bridge_registry.cancel(
+                notice.job_id,
                 notice.chat_id,
-                text,
-                reply_markup=ui.challenge_keyboard(notice.job_id),
+                notice.user_id,
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "challenge cleanup failed job_id=%s",
+                notice.job_id,
             )
 
     def notify(notice: ChallengeNotice) -> None:
-        asyncio.run_coroutine_threadsafe(deliver(notice), loop)
+        delivery = deliver(notice)
+        try:
+            future = asyncio.run_coroutine_threadsafe(delivery, loop)
+        except Exception:
+            delivery.close()
+            cancel_failed_notice(notice)
+            return
+
+        def delivery_finished(completed) -> None:
+            try:
+                completed.result()
+            except Exception:
+                cancel_failed_notice(notice)
+
+        future.add_done_callback(delivery_finished)
 
     services.bridge_registry.notifier = notify
     cleanup_debug_artifacts(
@@ -146,9 +180,22 @@ async def error_handler(update, context):
         getattr(user, "id", None),
         type(error).__name__ if error is not None else "Unknown",
     )
-    if message is not None:
+    bot = getattr(context, "bot", None)
+    chat_id = getattr(chat, "id", None)
+    if bot is not None and chat_id is not None:
         try:
-            await message.reply_text("Terjadi kesalahan internal. Silakan coba lagi.")
+            await bot.send_message(
+                chat_id,
+                "Terjadi kesalahan internal. Silakan coba lagi.",
+            )
+        except Exception:
+            pass
+    elif message is not None:
+        try:
+            await message.reply_text(
+                "Terjadi kesalahan internal. Silakan coba lagi.",
+                do_quote=False,
+            )
         except Exception:
             pass
 

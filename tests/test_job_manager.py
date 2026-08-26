@@ -64,6 +64,30 @@ def test_cancel_sets_event_and_closes_registered_driver():
         manager.shutdown()
 
 
+def test_cancel_closes_driver_before_noncooperative_worker_returns():
+    started = Event()
+    release = Event()
+    driver = MagicMock()
+    manager = JobManager(max_workers=1)
+
+    def worker(ctx):
+        ctx.register_driver(driver)
+        started.set()
+        release.wait(2)
+
+    try:
+        job = manager.submit("claim", 10, 20, "a@example.com", worker)
+        assert started.wait(1)
+
+        assert manager.request_cancel(job.job_id, chat_id=10, user_id=20) is True
+
+        driver.quit.assert_called_once_with()
+        assert manager.get(job.job_id).cancel_requested is True
+    finally:
+        release.set()
+        manager.shutdown()
+
+
 def test_worker_exception_becomes_sanitized_failed_job():
     manager = JobManager(max_workers=1)
     try:

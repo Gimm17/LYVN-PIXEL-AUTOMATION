@@ -23,10 +23,12 @@ class CaptchaBridge:
         *,
         registry: BridgeRegistry | None = None,
         job_id: str | None = None,
+        job_context=None,
     ):
         self._notify = notify
         self._lock = threading.Lock()
         self._active: BridgeRequest | None = None
+        self._job_context = job_context
 
         if registry is None:
             self._job_id = job_id or f"legacy-{uuid4()}"
@@ -49,6 +51,7 @@ class CaptchaBridge:
         screenshot_path: str | Path | None = None,
     ) -> BridgeRequest:
         """Block until the registered job request resolves, cancels, or times out."""
+        self.raise_if_cancelled()
         request = self._registry.begin(
             self._job_id,
             kind,
@@ -57,11 +60,18 @@ class CaptchaBridge:
             _on_published=self._set_active,
         )
         try:
-            return request.wait()
+            result = request.wait()
+            self.raise_if_cancelled()
+            return result
         finally:
             with self._lock:
                 if self._active is request:
                     self._active = None
+
+    def raise_if_cancelled(self) -> None:
+        context = self._job_context
+        if context is not None:
+            context.raise_if_cancelled()
 
     def _set_active(self, request: BridgeRequest) -> None:
         with self._lock:

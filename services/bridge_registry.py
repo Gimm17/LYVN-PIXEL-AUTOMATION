@@ -213,10 +213,17 @@ class BridgeRegistry:
             request = self._pending.get(job_id)
             if registration is None or request is None or not request._published:
                 return False
-            self._set_waiting(job_id, registration, False)
-            self._pending.pop(job_id, None)
-            request.cancelled = True
-            request._event.set()
+            try:
+                self._set_waiting(
+                    job_id,
+                    registration,
+                    False,
+                    best_effort=True,
+                )
+            finally:
+                self._pending.pop(job_id, None)
+                request.cancelled = True
+                request._event.set()
         return True
 
     def pending_for_owner(self, chat_id: int, user_id: int) -> BridgeRequest | None:
@@ -278,7 +285,7 @@ class BridgeRegistry:
                 target.set_waiting_input(waiting)
             elif self.job_manager is not None:
                 self.job_manager._set_waiting_input(job_id, waiting)
-        except (AutomationError, RuntimeError):
+        except Exception:
             if not best_effort:
                 raise
 

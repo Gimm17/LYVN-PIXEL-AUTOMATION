@@ -27,7 +27,7 @@ def require_admin(fn):
         if not is_authorized(update):
             message = getattr(update, "effective_message", None)
             if message is not None and hasattr(message, "reply_text"):
-                await message.reply_text("⛔ Bukan admin.")
+                await message.reply_text("⛔ Bukan admin.", do_quote=False)
             else:
                 query = getattr(update, "callback_query", None)
                 if query is not None and hasattr(query, "answer"):

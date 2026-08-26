@@ -11,6 +11,7 @@ from typing import Iterator
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from core.profile_paths import canonical_account_key
 from core.store import AccountStore
 
 
@@ -93,6 +94,7 @@ class AccountRepository:
     ) -> dict:
         if not isinstance(fields, dict):
             raise TypeError("fields must be a dictionary")
+        email = canonical_account_key(email)
 
         row = conn.execute(
             "SELECT encrypted_payload, revision FROM accounts WHERE email = ?", (email,)
@@ -127,6 +129,7 @@ class AccountRepository:
             return self._upsert_in_transaction(conn, email, fields)
 
     def get(self, email: str) -> dict | None:
+        email = canonical_account_key(email)
         conn = self._connect()
         try:
             row = conn.execute(
@@ -145,6 +148,7 @@ class AccountRepository:
             conn.close()
 
     def delete(self, email: str) -> None:
+        email = canonical_account_key(email)
         with self._write_transaction() as conn:
             conn.execute("DELETE FROM accounts WHERE email = ?", (email,))
 
@@ -182,6 +186,14 @@ class AccountRepository:
             legacy_accounts = AccountStore(backup_path, self._key_b64)._load()
             if not isinstance(legacy_accounts, dict):
                 raise RuntimeError("Gagal migrasi legacy store: data bukan object")
+            canonical_accounts = {}
+            for email, fields in legacy_accounts.items():
+                canonical_email = canonical_account_key(email)
+                if canonical_email in canonical_accounts:
+                    raise RuntimeError(
+                        "Legacy account migration has a canonical email collision"
+                    )
+                canonical_accounts[canonical_email] = fields
 
             with self._write_transaction() as conn:
                 migrated = conn.execute(
@@ -189,7 +201,15 @@ class AccountRepository:
                     ("legacy_json_migrated",),
                 ).fetchone()
                 if not migrated:
-                    for email, fields in legacy_accounts.items():
+                    for email, fields in canonical_accounts.items():
+                        existing = conn.execute(
+                            "SELECT 1 FROM accounts WHERE email = ?",
+                            (email,),
+                        ).fetchone()
+                        if existing:
+                            raise RuntimeError(
+                                "Legacy account migration has a canonical email collision"
+                            )
                         self._upsert_in_transaction(conn, email, fields)
 
                     conn.execute(
@@ -204,7 +224,7 @@ class AccountRepository:
         if migrated:
             backup_path.replace(legacy_path)
             return 0
-        return len(legacy_accounts)
+        return len(canonical_accounts)
 
     def _is_legacy_migrated(self) -> bool:
         conn = self._connect()

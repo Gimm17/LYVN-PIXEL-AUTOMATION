@@ -296,13 +296,22 @@ class AccountCreator:
             email=f"{username}@gmail.com",
             password=generate_password(),
         )
-        self._persist_context(context, status="incomplete")
         try:
+            self._check_cancelled()
+            self._persist_context(context, status="incomplete")
             self.driver.get(config.SIGNUP_URL)
             context.last_url = self.driver.current_url
+            self._check_cancelled()
             self._persist_context(context, status="incomplete")
             return self._run_page_driven(context)
         except AutomationError as error:
+            try:
+                self._check_cancelled()
+            except AutomationError as cancellation:
+                if cancellation.code == "JOB_CANCELLED":
+                    raise
+            if error.code == "JOB_CANCELLED":
+                raise
             self._persist_failure(context, error)
             raise
 
@@ -332,11 +341,19 @@ class AccountCreator:
                 automation_error,
             )
             raise automation_error from error
-        context.attempt_count += 1
-        self._persist_context(context, status="incomplete")
         try:
+            context.attempt_count += 1
+            self._check_cancelled()
+            self._persist_context(context, status="incomplete")
             return self._run_page_driven(context)
         except AutomationError as error:
+            try:
+                self._check_cancelled()
+            except AutomationError as cancellation:
+                if cancellation.code == "JOB_CANCELLED":
+                    raise
+            if error.code == "JOB_CANCELLED":
+                raise
             self._persist_failure(context, error)
             raise
 
@@ -430,6 +447,7 @@ class AccountCreator:
                 next_state.value if next_state is not None else state.value
             )
             context.last_url = self.driver.current_url
+            self._check_cancelled()
             self._persist_context(context, status="incomplete")
 
         self._check_cancelled()
@@ -441,11 +459,13 @@ class AccountCreator:
         )
 
     def _complete(self, context: SignupContext) -> dict:
+        self._check_cancelled()
         if not _is_authenticated_completion(self.driver):
             raise AutomationError(
                 "SIGNUP_SUCCESS_UNVERIFIED",
                 "Google account creation could not be verified.",
             )
+        self._check_cancelled()
         self._persist_context(
             context,
             status="created",

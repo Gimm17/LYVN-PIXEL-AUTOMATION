@@ -212,7 +212,8 @@ class JobManager:
                     "JOB_CANCELLED",
                     "Job cancelled.",
                 )
-            return True
+        self._close_drivers(job_id)
+        return True
 
     def _run_job(self, job_id: str, worker: Worker) -> None:
         with self._lock:

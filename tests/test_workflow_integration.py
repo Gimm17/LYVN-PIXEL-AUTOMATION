@@ -9,10 +9,18 @@ import pytest
 
 import config
 from core.errors import AutomationError
-from handlers.claim_handlers import _run_claim_flow, cmd_claim
+from core.job_manager import JobManager, JobStatus
+from handlers.claim_handlers import _run_claim_flow, cmd_claim, on_cancel
 from handlers.create_handlers import cmd_create, cmd_resume
 from services.account_creator import AccountCreator
-from tests.fakes import FakeBridge, ScriptedSignupDriver, fake_context, fake_text_update
+from services.bridge_registry import BridgeRegistry
+from tests.fakes import (
+    FakeBridge,
+    ScriptedSignupDriver,
+    fake_callback_update,
+    fake_context,
+    fake_text_update,
+)
 
 
 def _handler_services():
@@ -73,6 +81,50 @@ def test_claim_submits_managed_job_for_requested_account(monkeypatch):
     assert "job-claim" in update.effective_message.reply_text.await_args.args[0]
 
 
+def test_callback_cancellation_wakes_challenge_and_finishes_job_cancelled(
+    monkeypatch,
+):
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", {20})
+    pending = Event()
+    manager = JobManager(max_workers=1)
+    registry = BridgeRegistry(timeout_seconds=30, job_manager=manager)
+
+    def worker(job_context):
+        registry.register(
+            job_context.job_id,
+            10,
+            20,
+            job_context=job_context,
+        )
+        request = registry.begin(job_context.job_id, "otp", "OTP")
+        pending.set()
+        result = request.wait()
+        if result.cancelled:
+            raise AutomationError("CHALLENGE_TIMEOUT", "Challenge timed out.")
+
+    try:
+        job = manager.submit("claim", 10, 20, "saved@gmail.com", worker)
+        assert pending.wait(1)
+        update = fake_callback_update(
+            20,
+            10,
+            f"bridge_cancel:{job.job_id}",
+        )
+        context = fake_context(services=SimpleNamespace(
+            bridge_registry=registry,
+            job_manager=manager,
+        ))
+
+        asyncio.run(on_cancel(update, context))
+
+        result = manager.wait(job.job_id, 2)
+        assert result.status == JobStatus.CANCELLED
+        assert result.error_code == "JOB_CANCELLED"
+    finally:
+        registry.cleanup_job(job.job_id)
+        manager.shutdown()
+
+
 def test_managed_create_worker_releases_every_job_resource_on_failure(monkeypatch):
     from handlers.create_handlers import _run_managed_create
 
@@ -118,12 +170,101 @@ def test_managed_create_worker_releases_every_job_resource_on_failure(monkeypatc
         job_context=job_context,
     )
     services.bridge_registry.cleanup_job.assert_called_once_with(job_context.job_id)
+    services.proxy_manager.report_success.assert_called_once_with(proxy)
     job_context.register_driver.assert_called_once_with(driver)
     job_context.unregister_driver.assert_called_once_with(driver)
     driver.quit.assert_called_once_with()
     runtime.cleanup.assert_called_once_with()
     lease.acquire.assert_called_once_with()
     lease.release.assert_called_once_with()
+
+
+def test_create_proxy_preflight_failure_penalizes_proxy_before_browser(monkeypatch):
+    from handlers.create_handlers import _run_managed_create
+
+    services = _handler_services()
+    proxy = SimpleNamespace(url="http://proxy.test:8080")
+    services.proxy_manager.acquire.return_value = proxy
+    job_context = SimpleNamespace(
+        job_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        raise_if_cancelled=MagicMock(),
+    )
+    monkeypatch.setattr(
+        "handlers.create_handlers.probe_ip",
+        MagicMock(side_effect=AutomationError(
+            "PROXY_NETWORK_FAILURE",
+            "Proxy network check failed.",
+            retryable=True,
+            penalize_proxy=True,
+        )),
+    )
+    build_driver = MagicMock()
+    monkeypatch.setattr("handlers.create_handlers.build_driver", build_driver)
+
+    with pytest.raises(AutomationError) as exc_info:
+        _run_managed_create(
+            job_context,
+            services,
+            chat_id=10,
+            user_id=20,
+            account_key="saved@gmail.com",
+            report=MagicMock(),
+        )
+
+    assert exc_info.value.code == "PROXY_NETWORK_FAILURE"
+    services.proxy_manager.report_failure.assert_called_once_with(proxy)
+    services.proxy_manager.report_success.assert_not_called()
+    build_driver.assert_not_called()
+
+
+def test_create_cancellation_after_signup_skips_success_and_post_claim(monkeypatch):
+    from handlers.create_handlers import _run_managed_create
+
+    services = _handler_services()
+    services.proxy_manager.acquire.return_value = None
+    cancel_event = Event()
+
+    def raise_if_cancelled():
+        if cancel_event.is_set():
+            raise AutomationError("JOB_CANCELLED", "Job cancelled.")
+
+    job_context = SimpleNamespace(
+        job_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        cancel_event=cancel_event,
+        register_driver=MagicMock(),
+        unregister_driver=MagicMock(),
+        raise_if_cancelled=raise_if_cancelled,
+    )
+    runtime = SimpleNamespace(server_arg=None, extension_dir=None, cleanup=MagicMock())
+    lease = MagicMock()
+    driver = MagicMock()
+    report = MagicMock()
+
+    monkeypatch.setattr("handlers.create_handlers.prepare_proxy_runtime", lambda *args: runtime)
+    monkeypatch.setattr("handlers.create_handlers.ProfileLease", lambda *args: lease)
+    monkeypatch.setattr("handlers.create_handlers.build_driver", lambda *args, **kwargs: driver)
+
+    def finish_signup(*args, **kwargs):
+        cancel_event.set()
+        return {"status": "created", "email": "saved@gmail.com"}
+
+    monkeypatch.setattr("handlers.create_handlers.AccountCreator.run", finish_signup)
+    post_claim = MagicMock()
+    monkeypatch.setattr("handlers.create_handlers._claim_for_account", post_claim)
+
+    with pytest.raises(AutomationError) as exc_info:
+        _run_managed_create(
+            job_context,
+            services,
+            chat_id=10,
+            user_id=20,
+            account_key="saved@gmail.com",
+            report=report,
+        )
+
+    assert exc_info.value.code == "JOB_CANCELLED"
+    assert not any("Akun dibuat" in call.args[0] for call in report.call_args_list)
+    post_claim.assert_not_called()
 
 
 def test_managed_create_cleanup_continues_when_driver_quit_fails(monkeypatch):
@@ -791,6 +932,127 @@ def test_claim_boundary_persists_sanitized_error_without_proxy_penalty(
         "INVALID_CREDENTIALS",
         config.LOGS_DIR,
     )
+
+
+def test_claim_cancellation_after_checkout_discovery_skips_persistence(monkeypatch):
+    driver = MagicMock()
+    store = MagicMock()
+    manager = MagicMock()
+    manager.acquire.return_value = None
+    cancel_event = Event()
+    context = SimpleNamespace(job_id="job-cancel", cancel_event=cancel_event)
+    report = MagicMock()
+
+    def discover_checkout(*args):
+        cancel_event.set()
+        return "https://payments.google.com/checkout/success"
+
+    monkeypatch.setattr("handlers.claim_handlers.build_driver", lambda *args: driver)
+    monkeypatch.setattr("services.google_login.login", lambda *args: None)
+    monkeypatch.setattr("services.offer_claim.claim_trial", discover_checkout)
+
+    with pytest.raises(AutomationError) as exc_info:
+        _run_claim_flow(
+            report,
+            store,
+            manager,
+            bridge=None,
+            email="saved@gmail.com",
+            acc={"password": "secret"},
+            job_context=context,
+        )
+
+    assert exc_info.value.code == "JOB_CANCELLED"
+    assert not any(
+        call.args[1].get("checkout_url")
+        for call in store.upsert.call_args_list
+    )
+    assert not any("URL checkout" in call.args[0] for call in report.call_args_list)
+
+
+def test_claim_uses_job_context_cancellation_api_before_browser(monkeypatch):
+    context = SimpleNamespace(
+        job_id="job-cancel",
+        raise_if_cancelled=MagicMock(
+            side_effect=AutomationError("JOB_CANCELLED", "Job cancelled.")
+        ),
+    )
+    manager = MagicMock()
+    manager.acquire.return_value = None
+    build_driver = MagicMock()
+    monkeypatch.setattr("handlers.claim_handlers.build_driver", build_driver)
+
+    with pytest.raises(AutomationError) as exc_info:
+        _run_claim_flow(
+            MagicMock(),
+            MagicMock(),
+            manager,
+            bridge=None,
+            email="saved@gmail.com",
+            acc={"password": "secret"},
+            job_context=context,
+        )
+
+    assert exc_info.value.code == "JOB_CANCELLED"
+    context.raise_if_cancelled.assert_called_once_with()
+    build_driver.assert_not_called()
+
+
+def test_signup_cancellation_supersedes_browser_failure_persistence():
+    class CancelOnNavigationBridge(FakeBridge):
+        def __init__(self):
+            super().__init__()
+            self.cancelled = False
+
+        def raise_if_cancelled(self):
+            if self.cancelled:
+                raise AutomationError("JOB_CANCELLED", "Job cancelled.")
+
+    bridge = CancelOnNavigationBridge()
+    repository = MagicMock()
+    repository.get.return_value = None
+    driver = MagicMock(current_url="about:blank")
+
+    def cancelled_navigation(*args):
+        bridge.cancelled = True
+        raise AutomationError("BROWSER_OPERATION_FAILED", "Browser failed.")
+
+    driver.get.side_effect = cancelled_navigation
+
+    with pytest.raises(AutomationError) as exc_info:
+        AccountCreator(driver, repository, bridge).run("saved@gmail.com")
+
+    assert exc_info.value.code == "JOB_CANCELLED"
+    assert not any(
+        call.args[1].get("last_error_code")
+        for call in repository.upsert.call_args_list
+    )
+
+
+def test_signup_checks_cancellation_again_before_created_persistence(repository):
+    _seed_incomplete(repository)
+
+    class CancelAtCompletionBridge(FakeBridge):
+        def __init__(self):
+            super().__init__()
+            self.checks = 0
+
+        def raise_if_cancelled(self):
+            self.checks += 1
+            if self.checks >= 3:
+                raise AutomationError("JOB_CANCELLED", "Job cancelled.")
+
+    driver = ScriptedSignupDriver([
+        ("https://myaccount.google.com/", "account-marker"),
+    ])
+
+    with pytest.raises(AutomationError) as exc_info:
+        AccountCreator(driver, repository, CancelAtCompletionBridge()).resume(
+            "saved@gmail.com"
+        )
+
+    assert exc_info.value.code == "JOB_CANCELLED"
+    assert repository.get("saved@gmail.com")["status"] == "incomplete"
 
 
 def test_claim_retry_honors_cancellation_before_next_attempt(monkeypatch):

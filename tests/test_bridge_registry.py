@@ -82,6 +82,36 @@ def test_cleanup_cancels_and_signals_the_jobs_pending_request():
     assert registry.resolve("job-1", 10, 20, "123456") is False
 
 
+@pytest.mark.parametrize(
+    "transition_error",
+    [
+        AutomationError("JOB_CANCELLED", "Job cancelled."),
+        ValueError("job state already changed"),
+    ],
+)
+def test_cancel_wakes_request_when_job_state_transition_is_already_cancelled(
+    transition_error,
+):
+    class CancelledJobContext:
+        def set_waiting_input(self, waiting=True):
+            if not waiting:
+                raise transition_error
+
+    registry = BridgeRegistry(timeout_seconds=30)
+    registry.register(
+        "job-1",
+        10,
+        20,
+        job_context=CancelledJobContext(),
+    )
+    request = registry.begin("job-1", "otp", "OTP")
+
+    assert registry.cancel("job-1", 10, 20) is True
+    assert request.wait().cancelled is True
+    assert request.is_pending is False
+    assert registry.pending_for_owner(10, 20) is None
+
+
 def test_challenge_updates_job_context_waiting_state():
     class RecordingJobContext:
         def __init__(self):

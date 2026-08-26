@@ -55,6 +55,17 @@ def test_repository_lists_and_deletes_accounts(tmp_path):
     assert repository.list_emails() == ["b@example.com"]
 
 
+def test_repository_canonicalizes_every_email_operation(tmp_path):
+    repository = repo(tmp_path)
+
+    repository.upsert(" User@Example.COM ", {"status": "existing"})
+
+    assert repository.list_emails() == ["user@example.com"]
+    assert repository.get("USER@example.com")["status"] == "existing"
+    repository.delete(" USER@EXAMPLE.COM ")
+    assert repository.get("user@example.com") is None
+
+
 def test_concurrent_updates_do_not_drop_fields(tmp_path):
     repository = repo(tmp_path)
     repository.upsert("a@example.com", {"status": "existing"})
@@ -101,6 +112,22 @@ def test_failed_migration_leaves_legacy_file_untouched(tmp_path):
         repository.migrate_legacy_json(legacy)
 
     assert legacy.read_bytes() == b"not-fernet"
+
+
+def test_legacy_migration_rejects_canonical_email_collisions(tmp_path):
+    key = Fernet.generate_key().decode()
+    legacy = tmp_path / "accounts.json"
+    store = AccountStore(legacy, key)
+    store.upsert("User@Example.com", {"status": "first"})
+    store.upsert(" user@example.COM ", {"status": "second"})
+    original = legacy.read_bytes()
+    repository = AccountRepository(tmp_path / "accounts.db", key)
+
+    with pytest.raises(RuntimeError, match="collision"):
+        repository.migrate_legacy_json(legacy)
+
+    assert legacy.read_bytes() == original
+    assert repository.list_emails() == []
 
 
 def test_failed_legacy_backup_move_leaves_database_and_source_unchanged(

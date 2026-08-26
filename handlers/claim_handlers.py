@@ -11,7 +11,7 @@ from telegram.ext import ContextTypes
 
 import config
 from core.errors import AutomationError
-from core.profile_paths import ProfileLease, profile_path_for
+from core.profile_paths import ProfileLease, canonical_account_key, profile_path_for
 from core.proxy_manager import ProxyManager
 from handlers.common import get_services, require_admin
 from services.browser_factory import (
@@ -130,7 +130,7 @@ async def cmd_claim(update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Format: /claim email@gmail.com")
         return
-    email = context.args[0].strip()
+    email = canonical_account_key(context.args[0])
     services = get_services(context)
     store = services.repository
     acc = store.get(email)
@@ -182,6 +182,7 @@ def _run_managed_claim(
     account: dict,
     report,
 ):
+    email = canonical_account_key(email)
     profile_dir = profile_path_for(email)
     lease = ProfileLease(profile_dir)
     registered = False
@@ -198,6 +199,7 @@ def _run_managed_claim(
             config.MANUAL_TIMEOUT_SECONDS,
             registry=services.bridge_registry,
             job_id=job_context.job_id,
+            job_context=job_context,
         )
         lease.acquire()
         acquired = True
@@ -248,6 +250,7 @@ def _run_claim_flow(
     job_context=None,
     profile_dir=None,
 ):
+    email = canonical_account_key(email)
     proxy = mgr.acquire(email)
     managed_resources = profile_dir is not None
     profile_dir = profile_dir or profile_path_for(email)
@@ -255,7 +258,14 @@ def _run_claim_flow(
     proxy_runtime = None
 
     def check_cancelled() -> None:
-        if job_context is not None and job_context.cancel_event.is_set():
+        if job_context is None:
+            return
+        check = getattr(job_context, "raise_if_cancelled", None)
+        if check is not None:
+            check()
+            return
+        cancel_event = getattr(job_context, "cancel_event", None)
+        if cancel_event is not None and cancel_event.is_set():
             raise AutomationError("JOB_CANCELLED", "Job cancelled.")
 
     def operation() -> str:
@@ -276,6 +286,7 @@ def _run_claim_flow(
                 job_id = job_context.job_id if job_context is not None else email
                 if proxy is not None:
                     probe_ip(proxy.url)
+                    check_cancelled()
                 proxy_runtime = prepare_proxy_runtime(
                     proxy,
                     config.DATA_DIR / "proxy_runtime",
@@ -296,16 +307,20 @@ def _run_claim_flow(
             register = getattr(job_context, "register_driver", None)
             if register is not None:
                 register(driver)
+            check_cancelled()
             from services.google_login import login as glogin
             from services.offer_claim import claim_trial
 
             password = acc.get("password", "")
             glogin(driver, email, password, acc.get("totp_secret", ""), bridge)
+            check_cancelled()
             report("🔎 Mencari offer…")
             url = claim_trial(driver, bridge)
+            check_cancelled()
         except AutomationError:
             raise
         except Exception:
+            check_cancelled()
             raise AutomationError(
                 "BROWSER_OPERATION_FAILED",
                 "Operasi browser gagal. Coba lagi.",
@@ -313,11 +328,20 @@ def _run_claim_flow(
                 penalize_proxy=True,
             ) from None
         store.upsert(email, {"checkout_url": url})
+        check_cancelled()
         report(f"🎉 URL checkout:\n{url}")
         return url
 
     def on_error(error: AutomationError, attempt: int) -> None:
         nonlocal proxy
+        if error.code == "JOB_CANCELLED":
+            return
+        try:
+            check_cancelled()
+        except AutomationError as cancellation:
+            if cancellation.code == "JOB_CANCELLED":
+                return
+            raise
         sanitized = _sanitize_claim_error(error.public_message, acc)
         correlation = job_context.job_id if job_context is not None else "unmanaged"
         log.warning(
@@ -365,11 +389,14 @@ def _run_claim_flow(
             sleep_fn=sleep_between_attempts,
             delay_fn=lambda: random.uniform(*config.RETRY_DELAY_RANGE),
         )
+        check_cancelled()
         if proxy is not None:
             mgr.report_success(proxy)
         return url
     except AutomationError as error:
-        report(f"❌ Claim gagal: {_sanitize_claim_error(error.public_message, acc)}")
+        if error.code != "JOB_CANCELLED":
+            check_cancelled()
+            report(f"❌ Claim gagal: {_sanitize_claim_error(error.public_message, acc)}")
         raise
     finally:
         cleanup_failed = False
@@ -452,17 +479,21 @@ async def on_text(update, context: ContextTypes.DEFAULT_TYPE):
 async def on_cancel(update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    registry = get_services(context).bridge_registry
+    services = get_services(context)
     job_id = query.data.partition(":")[2]
-    ok = registry.cancel(
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    accepted = services.job_manager.request_cancel(
         job_id,
-        update.effective_chat.id,
-        update.effective_user.id,
+        chat_id=chat_id,
+        user_id=user_id,
     )
+    if accepted:
+        services.bridge_registry.cancel(job_id, chat_id, user_id)
     await query.edit_message_text(
         text=(
             "❌ Dibatalkan."
-            if ok
-            else "Tidak ada challenge aktif untuk job ini."
+            if accepted
+            else "Job tidak ditemukan / bukan milik Anda."
         )
     )

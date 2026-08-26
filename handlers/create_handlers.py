@@ -8,7 +8,7 @@ from telegram.ext import ContextTypes
 
 import config
 from core.errors import AutomationError
-from core.profile_paths import ProfileLease, profile_path_for
+from core.profile_paths import ProfileLease, canonical_account_key, profile_path_for
 from handlers.common import get_services, require_admin
 from services.account_creator import AccountCreator, generate_username
 from services.browser_factory import (
@@ -41,7 +41,7 @@ async def cmd_create(update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     user_id = update.effective_user.id
     hint = generate_username("user", random.choice(["lyvn", "pixel", "auto"]))
-    account_key = f"{hint}@gmail.com"
+    account_key = canonical_account_key(f"{hint}@gmail.com")
     report = _threadsafe_reporter(context, chat_id, asyncio.get_running_loop())
 
     def worker(job_context):
@@ -72,7 +72,7 @@ async def cmd_create(update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_resume(update, context: ContextTypes.DEFAULT_TYPE):
     services = get_services(context)
     incomplete = services.repository.find_by_status("incomplete")
-    requested = context.args[0].strip().lower() if context.args else ""
+    requested = canonical_account_key(context.args[0]) if context.args else ""
 
     if requested:
         if requested not in incomplete:
@@ -130,6 +130,7 @@ def _run_managed_create(
     report,
 ) -> None:
     """Run one account workflow with job-scoped browser resources."""
+    account_key = canonical_account_key(account_key)
     proxy = services.proxy_manager.acquire(account_key)
     runtime = None
     driver = None
@@ -148,10 +149,18 @@ def _run_managed_create(
             config.MANUAL_TIMEOUT_SECONDS,
             registry=services.bridge_registry,
             job_id=job_context.job_id,
+            job_context=job_context,
         )
         job_context.raise_if_cancelled()
         if proxy is not None:
-            probe_ip(proxy.url)
+            try:
+                probe_ip(proxy.url)
+            except AutomationError as error:
+                if error.penalize_proxy:
+                    services.proxy_manager.report_failure(proxy)
+                raise
+            services.proxy_manager.report_success(proxy)
+        job_context.raise_if_cancelled()
         runtime = prepare_proxy_runtime(
             proxy,
             config.DATA_DIR / "proxy_runtime",
@@ -174,12 +183,15 @@ def _run_managed_create(
         result = AccountCreator(driver, services.repository, bridge).run(
             email_hint=account_key
         )
+        job_context.raise_if_cancelled()
         if result["status"] != "created":
             state = result.get("state", "-")
             report(f"Pendaftaran terhenti di state {state}. Gunakan /resume.")
             return
         email = result["email"]
+        job_context.raise_if_cancelled()
         report(f"✅ Akun dibuat: {email}")
+        job_context.raise_if_cancelled()
         _claim_for_account(
             report,
             driver,
@@ -188,6 +200,7 @@ def _run_managed_create(
             bridge,
             email,
             proxy,
+            job_context=job_context,
         )
     finally:
         cleanup_failed = False
@@ -231,11 +244,24 @@ def _run_managed_create(
             )
 
 
-def _claim_for_account(report, driver, repository, manager, bridge, email, proxy):
+def _claim_for_account(
+    report,
+    driver,
+    repository,
+    manager,
+    bridge,
+    email,
+    proxy,
+    *,
+    job_context=None,
+):
     """Claim after account creation using the already authenticated browser."""
     from services.google_login import login as google_login
     from services.offer_claim import claim_trial
 
+    email = canonical_account_key(email)
+    if job_context is not None:
+        job_context.raise_if_cancelled()
     account = repository.get(email) or {}
     password = bytearray(account.get("password", "").encode())
     try:
@@ -246,17 +272,29 @@ def _claim_for_account(report, driver, repository, manager, bridge, email, proxy
             account.get("totp_secret", ""),
             bridge,
         )
+        if job_context is not None:
+            job_context.raise_if_cancelled()
         report("🔎 Mencari offer Gemini Pro…")
         url = claim_trial(driver, bridge)
+        if job_context is not None:
+            job_context.raise_if_cancelled()
         repository.upsert(email, {"checkout_url": url})
+        if job_context is not None:
+            job_context.raise_if_cancelled()
         report(f"🎉 URL checkout:\n{url}")
     except AutomationError as error:
+        if job_context is not None:
+            job_context.raise_if_cancelled()
+        if error.code == "JOB_CANCELLED":
+            raise
         log.warning("post-create claim failed code=%s", error.code)
         report(f"❌ Claim gagal: {error.public_message}")
         if proxy is not None and error.penalize_proxy:
             manager.report_failure(proxy)
         raise
     except Exception:
+        if job_context is not None:
+            job_context.raise_if_cancelled()
         log.error("unexpected post-create claim failure")
         report("❌ Claim gagal secara tidak terduga.")
         raise AutomationError(

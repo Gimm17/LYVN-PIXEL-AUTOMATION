@@ -1,6 +1,9 @@
 import threading
 import time
 
+import pytest
+
+from core.errors import AutomationError
 from services.captcha_bridge import BridgeRequest, CaptchaBridge
 from services.bridge_registry import BridgeRegistry
 
@@ -83,6 +86,25 @@ def test_adapter_delegates_to_a_registered_job_bridge():
     assert registry.resolve("job-1", 10, 20, "123456") is True
     thread.join(timeout=2)
     assert seen["request"].answer == "123456"
+
+
+def test_managed_adapter_propagates_job_cancellation_checks():
+    class CancelledContext:
+        def raise_if_cancelled(self):
+            raise AutomationError("JOB_CANCELLED", "Job cancelled.")
+
+    registry = BridgeRegistry(timeout_seconds=1)
+    registry.register("job-1", 10, 20)
+    bridge = CaptchaBridge(
+        registry=registry,
+        job_id="job-1",
+        job_context=CancelledContext(),
+    )
+
+    with pytest.raises(AutomationError) as exc_info:
+        bridge.raise_if_cancelled()
+
+    assert exc_info.value.code == "JOB_CANCELLED"
 
 
 def test_legacy_notifier_assignment_remains_compatible():

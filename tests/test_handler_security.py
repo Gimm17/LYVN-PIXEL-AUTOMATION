@@ -75,7 +75,27 @@ def test_login_message_is_deleted_best_effort(tmp_path, monkeypatch):
     asyncio.run(auth_handlers.cmd_login(update, context))
 
     update.effective_message.delete.assert_awaited_once()
+    update.effective_message.reply_text.assert_not_awaited()
+    context.bot.send_message.assert_awaited_once_with(
+        10,
+        "✅ a@example.com tersimpan.",
+    )
     assert repository.get("a@example.com")["password"] == "secret"
+
+
+def test_login_format_error_uses_fresh_unquoted_bot_message(monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", {20})
+    update = fake_text_update(20, 10, "/login leaked-secret")
+    context = fake_context(services=SimpleNamespace(repository=MagicMock()))
+    context.args = ["leaked-secret"]
+
+    asyncio.run(auth_handlers.cmd_login(update, context))
+
+    update.effective_message.reply_text.assert_not_awaited()
+    context.bot.send_message.assert_awaited_once_with(
+        10,
+        "Format: /login email|password|totp_secret",
+    )
 
 
 def test_jobs_lists_only_sanitized_current_chat_records(monkeypatch):
@@ -143,6 +163,26 @@ def test_account_output_never_contains_secrets(monkeypatch):
     assert "payments.example" not in rendered
 
 
+def test_claim_canonicalizes_account_before_lookup_and_submission(monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", {20})
+    services = SimpleNamespace(
+        repository=MagicMock(),
+        job_manager=MagicMock(),
+        proxy_manager=MagicMock(),
+        bridge_registry=MagicMock(),
+    )
+    services.repository.get.return_value = {"password": "secret"}
+    services.job_manager.submit.return_value = SimpleNamespace(job_id="job-1")
+    context = fake_context(services=services)
+    context.args = [" User@Example.COM "]
+    update = fake_text_update(20, 10, "/claim User@Example.COM")
+
+    asyncio.run(claim_handlers.cmd_claim(update, context))
+
+    services.repository.get.assert_called_once_with("user@example.com")
+    assert services.job_manager.submit.call_args.kwargs["account"] == "user@example.com"
+
+
 def test_netcheck_uses_selected_proxy_without_exposing_proxy_secrets(monkeypatch):
     monkeypatch.setattr(config, "ADMIN_USER_IDS", {20})
     proxy = SimpleNamespace(url="http://user:proxy-secret@proxy.test:8080")
@@ -169,11 +209,15 @@ def test_netcheck_uses_selected_proxy_without_exposing_proxy_secrets(monkeypatch
 
 def test_global_error_handler_never_replies_with_exception_text():
     update = fake_text_update(20, 10, "/claim saved@gmail.com")
-    context = SimpleNamespace(error=RuntimeError("password=LeakedSecret"))
+    context = SimpleNamespace(
+        error=RuntimeError("password=LeakedSecret"),
+        bot=AsyncMock(),
+    )
 
     asyncio.run(main_module.error_handler(update, context))
 
-    rendered = update.effective_message.reply_text.await_args.args[0]
+    update.effective_message.reply_text.assert_not_awaited()
+    rendered = context.bot.send_message.await_args.args[1]
     assert "LeakedSecret" not in rendered
     assert "kesalahan internal" in rendered
 
@@ -231,6 +275,108 @@ def test_post_shutdown_still_stops_jobs_when_bridge_cancel_fails(monkeypatch):
     job_manager.shutdown.assert_called_once_with()
 
 
+def test_challenge_notifier_falls_back_from_photo_to_text(tmp_path, monkeypatch):
+    from services.bridge_registry import ChallengeNotice
+
+    screenshot = tmp_path / "challenge.png"
+    screenshot.write_bytes(b"png")
+    registry = MagicMock()
+    application = SimpleNamespace(
+        bot_data={"services": SimpleNamespace(bridge_registry=registry)},
+        bot=SimpleNamespace(
+            send_photo=AsyncMock(side_effect=RuntimeError("photo rejected")),
+            send_message=AsyncMock(),
+        ),
+    )
+    monkeypatch.setattr(main_module, "cleanup_debug_artifacts", MagicMock())
+    notice = ChallengeNotice(
+        job_id="job-1",
+        chat_id=10,
+        user_id=20,
+        prompt="Enter OTP",
+        kind="otp",
+        screenshot_path=screenshot,
+        callback_data="bridge_cancel:job-1",
+    )
+
+    async def scenario():
+        await main_module.post_init(application)
+        registry.notifier(notice)
+        await asyncio.sleep(0.01)
+
+    asyncio.run(scenario())
+
+    application.bot.send_photo.assert_awaited_once()
+    application.bot.send_message.assert_awaited_once()
+    registry.cancel.assert_not_called()
+
+
+def test_challenge_notifier_failure_cancels_bridge_and_logs_safe_id(
+    tmp_path, monkeypatch, caplog
+):
+    from services.bridge_registry import ChallengeNotice
+
+    screenshot = tmp_path / "challenge.png"
+    screenshot.write_bytes(b"png")
+    registry = MagicMock()
+    application = SimpleNamespace(
+        bot_data={"services": SimpleNamespace(bridge_registry=registry)},
+        bot=SimpleNamespace(
+            send_photo=AsyncMock(side_effect=RuntimeError("secret photo failure")),
+            send_message=AsyncMock(side_effect=RuntimeError("secret text failure")),
+        ),
+    )
+    monkeypatch.setattr(main_module, "cleanup_debug_artifacts", MagicMock())
+    notice = ChallengeNotice(
+        job_id="job-safe-id",
+        chat_id=10,
+        user_id=20,
+        prompt="password=DoNotLog",
+        kind="otp",
+        screenshot_path=screenshot,
+        callback_data="bridge_cancel:job-safe-id",
+    )
+
+    async def scenario():
+        await main_module.post_init(application)
+        registry.notifier(notice)
+        await asyncio.sleep(0.01)
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(scenario())
+
+    registry.cancel.assert_called_once_with("job-safe-id", 10, 20)
+    assert "job-safe-id" in caplog.text
+    assert "DoNotLog" not in caplog.text
+    assert "secret photo failure" not in caplog.text
+    assert "secret text failure" not in caplog.text
+
+
+def test_challenge_notifier_scheduling_failure_cancels_bridge(monkeypatch):
+    from services.bridge_registry import ChallengeNotice
+
+    registry = MagicMock()
+    application = SimpleNamespace(
+        bot_data={"services": SimpleNamespace(bridge_registry=registry)},
+        bot=SimpleNamespace(send_message=AsyncMock()),
+    )
+    monkeypatch.setattr(main_module, "cleanup_debug_artifacts", MagicMock())
+    notice = ChallengeNotice(
+        job_id="job-closed-loop",
+        chat_id=10,
+        user_id=20,
+        prompt="Enter OTP",
+        kind="otp",
+        screenshot_path=None,
+        callback_data="bridge_cancel:job-closed-loop",
+    )
+
+    asyncio.run(main_module.post_init(application))
+    registry.notifier(notice)
+
+    registry.cancel.assert_called_once_with("job-closed-loop", 10, 20)
+
+
 def test_text_from_non_admin_cannot_resolve_challenge(monkeypatch):
     monkeypatch.setattr(config, "ADMIN_USER_IDS", {20})
     update = fake_text_update(user_id=99, chat_id=10, text="123456")
@@ -241,7 +387,9 @@ def test_text_from_non_admin_cannot_resolve_challenge(monkeypatch):
     asyncio.run(on_text(update, context))
 
     registry.resolve.assert_not_called()
-    update.effective_message.reply_text.assert_awaited_once_with("⛔ Bukan admin.")
+    update.effective_message.reply_text.assert_awaited_once_with(
+        "⛔ Bukan admin.", do_quote=False
+    )
 
 
 def test_text_answer_is_routed_with_chat_and_user_ownership(monkeypatch):
@@ -266,13 +414,21 @@ def test_callback_owner_is_checked_before_cancel(monkeypatch):
     )
     registry = MagicMock()
     registry.cancel.return_value = False
-    context = fake_context(services=SimpleNamespace(bridge_registry=registry))
+    manager = MagicMock()
+    manager.request_cancel.return_value = False
+    context = fake_context(services=SimpleNamespace(
+        bridge_registry=registry,
+        job_manager=manager,
+    ))
 
     asyncio.run(on_cancel(update, context))
 
-    registry.cancel.assert_called_once_with("job-1", 999, 20)
+    manager.request_cancel.assert_called_once_with(
+        "job-1", chat_id=999, user_id=20
+    )
+    registry.cancel.assert_not_called()
     update.callback_query.edit_message_text.assert_awaited_once_with(
-        text="Tidak ada challenge aktif untuk job ini."
+        text="Job tidak ditemukan / bukan milik Anda."
     )
 
 
@@ -282,11 +438,16 @@ def test_callback_from_non_admin_cannot_cancel_challenge(monkeypatch):
         user_id=99, chat_id=10, data="bridge_cancel:job-1"
     )
     registry = MagicMock()
-    context = fake_context(services=SimpleNamespace(bridge_registry=registry))
+    manager = MagicMock()
+    context = fake_context(services=SimpleNamespace(
+        bridge_registry=registry,
+        job_manager=manager,
+    ))
 
     asyncio.run(on_cancel(update, context))
 
     registry.cancel.assert_not_called()
+    manager.request_cancel.assert_not_called()
     update.callback_query.answer.assert_awaited_once_with(
         text="⛔ Bukan admin.", show_alert=True
     )
@@ -322,7 +483,9 @@ def test_empty_admin_configuration_fails_closed(monkeypatch):
     asyncio.run(wrapped(update, fake_context()))
 
     handler.assert_not_awaited()
-    update.effective_message.reply_text.assert_awaited_once_with("⛔ Bukan admin.")
+    update.effective_message.reply_text.assert_awaited_once_with(
+        "⛔ Bukan admin.", do_quote=False
+    )
 
 
 def test_challenge_keyboard_targets_specific_job():
@@ -345,4 +508,32 @@ def test_bridge_validation_error_is_reported_to_admin(monkeypatch):
 
     update.effective_message.reply_text.assert_awaited_once_with(
         "OTP must contain 4 to 10 digits."
+    )
+
+
+def test_callback_cancel_cancels_owned_job_and_pending_bridge(monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", {20})
+    update = fake_callback_update(
+        user_id=20,
+        chat_id=10,
+        data="bridge_cancel:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    )
+    manager = MagicMock()
+    manager.request_cancel.return_value = True
+    registry = MagicMock()
+    registry.cancel.return_value = True
+    context = fake_context(services=SimpleNamespace(
+        bridge_registry=registry,
+        job_manager=manager,
+    ))
+
+    asyncio.run(on_cancel(update, context))
+
+    job_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    manager.request_cancel.assert_called_once_with(
+        job_id, chat_id=10, user_id=20
+    )
+    registry.cancel.assert_called_once_with(job_id, 10, 20)
+    update.callback_query.edit_message_text.assert_awaited_once_with(
+        text="❌ Dibatalkan."
     )

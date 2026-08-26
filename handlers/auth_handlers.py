@@ -1,6 +1,7 @@
 """Secure account-management Telegram commands."""
 from telegram.ext import ContextTypes
 
+from core.profile_paths import canonical_account_key
 from handlers.common import get_services, require_admin
 import handlers.ui as ui
 
@@ -25,15 +26,21 @@ async def cmd_login(update, context: ContextTypes.DEFAULT_TYPE):
     raw = context.args[0] if context.args else ""
     parts = raw.split("|")
     if len(parts) < 2 or not parts[0].strip() or not parts[1]:
-        await message.reply_text("Format: /login email|password|totp_secret")
+        await context.bot.send_message(
+            update.effective_chat.id,
+            "Format: /login email|password|totp_secret",
+        )
         return
-    email, password = parts[0].strip().lower(), parts[1]
+    email, password = canonical_account_key(parts[0]), parts[1]
     totp = parts[2].strip() if len(parts) > 2 else ""
     get_services(context).repository.upsert(
         email,
         {"password": password, "totp_secret": totp, "status": "existing"},
     )
-    await message.reply_text(f"✅ {email} tersimpan.")
+    await context.bot.send_message(
+        update.effective_chat.id,
+        f"✅ {email} tersimpan.",
+    )
 
 
 @require_admin
@@ -43,7 +50,7 @@ async def cmd_account(update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("Format: /account email@gmail.com")
         return
 
-    email = context.args[0].strip().lower()
+    email = canonical_account_key(context.args[0])
     account = get_services(context).repository.get(email)
     if account is None:
         await update.effective_message.reply_text("Akun tidak ditemukan.")
