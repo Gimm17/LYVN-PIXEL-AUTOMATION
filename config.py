@@ -44,14 +44,25 @@ def _env_int(key: str, default: int = 0) -> int:
         return default
 
 
-def _env_admin_ids(key: str = "ADMIN_USER_IDS") -> set[int]:
+def _parse_admin_ids(raw: str | None) -> tuple[set[int], bool]:
     values = set()
-    for raw_value in _env_text(key).replace(";", ",").split(","):
-        try:
-            values.add(int(raw_value.strip()))
-        except (TypeError, ValueError):
+    malformed = False
+    if raw is None:
+        return values, malformed
+    for raw_value in raw.replace(";", ",").split(","):
+        token = raw_value.strip()
+        if not token:
+            malformed = True
             continue
-    return values
+        try:
+            values.add(int(token))
+        except (TypeError, ValueError):
+            malformed = True
+    return values, malformed
+
+
+def _env_admin_ids(key: str = "ADMIN_USER_IDS") -> set[int]:
+    return _parse_admin_ids(os.environ.get(key))[0]
 
 
 # --- Telegram ---
@@ -101,6 +112,9 @@ def validate_runtime_config() -> list[str]:
         errors.append("ADMIN_USER_IDS wajib berisi minimal satu admin")
     elif any(admin_id <= 0 for admin_id in ADMIN_USER_IDS):
         errors.append("ADMIN_USER_IDS wajib berisi bilangan bulat positif")
+    _, malformed_admin_ids = _parse_admin_ids(os.environ.get("ADMIN_USER_IDS"))
+    if malformed_admin_ids:
+        errors.append("ADMIN_USER_IDS berisi token yang tidak valid")
     try:
         Fernet(ENCRYPTION_KEY.encode())
     except Exception:

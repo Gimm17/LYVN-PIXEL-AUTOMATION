@@ -113,3 +113,43 @@ def test_runtime_config_rejects_non_positive_admin_ids(monkeypatch):
     errors = config.validate_runtime_config()
 
     assert any("ADMIN_USER_IDS" in item and "positif" in item for item in errors)
+
+
+@pytest.mark.parametrize(
+    "raw_admin_ids",
+    [
+        "123,not-an-id",
+        "123,,456",
+    ],
+)
+def test_runtime_config_rejects_malformed_supplied_admin_tokens(
+    monkeypatch,
+    raw_admin_ids,
+):
+    monkeypatch.setenv("ADMIN_USER_IDS", raw_admin_ids)
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "token")
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", config._env_admin_ids())
+    monkeypatch.setattr(config, "ENCRYPTION_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(config, "MAX_BROWSER_WORKERS", 1)
+    monkeypatch.setattr(config, "DEBUG_ARTIFACT_RETENTION_DAYS", 7)
+
+    errors = config.validate_runtime_config()
+
+    assert any(
+        "ADMIN_USER_IDS" in item and "tidak valid" in item
+        for item in errors
+    )
+
+
+def test_runtime_config_preserves_unset_admin_env_semantics(monkeypatch):
+    monkeypatch.delenv("ADMIN_USER_IDS", raising=False)
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "token")
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", {123})
+    monkeypatch.setattr(config, "ENCRYPTION_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(config, "MAX_BROWSER_WORKERS", 1)
+    monkeypatch.setattr(config, "DEBUG_ARTIFACT_RETENTION_DAYS", 7)
+
+    assert not any(
+        "ADMIN_USER_IDS" in item
+        for item in config.validate_runtime_config()
+    )
