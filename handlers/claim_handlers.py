@@ -78,24 +78,34 @@ def _run_claim_flow(
     def operation() -> str:
         nonlocal driver
         check_cancelled()
-        args_list = build_chrome_args(
-            str(profile_dir),
-            proxy.server_arg if proxy else None,
-            headless=config.HEADLESS,
-        )
-        if driver is not None:
-            try:
-                driver.quit()
-            except Exception:
-                pass
-        driver = build_driver(make_options(args_list), create_device_profile())
-        from services.google_login import login as glogin
-        from services.offer_claim import claim_trial
+        try:
+            args_list = build_chrome_args(
+                str(profile_dir),
+                proxy.server_arg if proxy else None,
+                headless=config.HEADLESS,
+            )
+            if driver is not None:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+            driver = build_driver(make_options(args_list), create_device_profile())
+            from services.google_login import login as glogin
+            from services.offer_claim import claim_trial
 
-        password = acc.get("password", "")
-        glogin(driver, email, password, acc.get("totp_secret", ""), bridge)
-        report("🔎 Mencari offer…")
-        url = claim_trial(driver, bridge)
+            password = acc.get("password", "")
+            glogin(driver, email, password, acc.get("totp_secret", ""), bridge)
+            report("🔎 Mencari offer…")
+            url = claim_trial(driver, bridge)
+        except AutomationError:
+            raise
+        except Exception:
+            raise AutomationError(
+                "BROWSER_OPERATION_FAILED",
+                "Operasi browser gagal. Coba lagi.",
+                retryable=True,
+                penalize_proxy=True,
+            ) from None
         store.upsert(email, {"checkout_url": url})
         report(f"🎉 URL checkout:\n{url}")
         return url
@@ -116,12 +126,16 @@ def _run_claim_flow(
             job_id = job_context.job_id if job_context is not None else email
             dump_browser_debug(driver, job_id, error.code, config.LOGS_DIR)
         report(f"⚠️ Attempt {attempt + 1} gagal: {sanitized}")
-        if proxy is not None and error.penalize_proxy:
+        penalized_proxy = proxy is not None and error.penalize_proxy
+        if penalized_proxy:
             mgr.report_failure(proxy)
         if should_retry(error, attempt, config.MAX_RETRIES):
             check_cancelled()
             new_proxy = mgr.acquire(email)
-            if new_proxy is not None and (
+            if new_proxy is None and penalized_proxy:
+                proxy = None
+                report("🌐 Tidak ada proxy sehat; coba koneksi langsung…")
+            elif new_proxy is not None and (
                 proxy is None or new_proxy.server_arg != proxy.server_arg
             ):
                 proxy = new_proxy

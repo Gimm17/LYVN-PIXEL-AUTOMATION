@@ -658,3 +658,119 @@ def test_claim_retry_checks_cancellation_immediately_before_sleep(monkeypatch):
     operation.assert_called_once_with(driver, None)
     manager.report_failure.assert_not_called()
     sleep.assert_not_called()
+
+
+def test_claim_normalizes_unexpected_browser_failure_without_leaking_details(
+    monkeypatch,
+):
+    driver = MagicMock()
+    store = MagicMock()
+    proxy = SimpleNamespace(server_arg="http://proxy.test:8080")
+    manager = MagicMock()
+    manager.acquire.return_value = proxy
+    report = MagicMock()
+    login = MagicMock(
+        side_effect=RuntimeError("password=RawSeleniumSecret driver exploded")
+    )
+    debug = MagicMock()
+    sleep = MagicMock()
+
+    monkeypatch.setattr(config, "MAX_RETRIES", 2)
+    monkeypatch.setattr("handlers.claim_handlers.build_driver", lambda *args: driver)
+    monkeypatch.setattr("services.google_login.login", login)
+    monkeypatch.setattr("services.offer_claim.claim_trial", MagicMock())
+    monkeypatch.setattr("handlers.claim_handlers.dump_browser_debug", debug)
+    monkeypatch.setattr("handlers.claim_handlers.time.sleep", sleep)
+    monkeypatch.setattr("handlers.claim_handlers.random.uniform", lambda *args: 0)
+
+    with pytest.raises(AutomationError) as exc_info:
+        _run_claim_flow(
+            report,
+            store,
+            manager,
+            bridge=None,
+            email="saved@gmail.com",
+            acc={"password": "SavedPassword1!"},
+            job_context=SimpleNamespace(job_id="job-4", cancel_event=Event()),
+        )
+
+    error = exc_info.value
+    assert error.code == "BROWSER_OPERATION_FAILED"
+    assert error.public_message == "Operasi browser gagal. Coba lagi."
+    assert error.retryable is True
+    assert error.penalize_proxy is True
+    assert error.__cause__ is None
+    assert error.__suppress_context__ is True
+    assert login.call_count == 2
+    assert manager.report_failure.call_count == 2
+    assert sleep.call_count == 1
+    assert debug.call_count == 2
+    saved = store.upsert.call_args.args[1]
+    assert saved["last_error_code"] == "BROWSER_OPERATION_FAILED"
+    assert saved["last_error_message"] == "Operasi browser gagal. Coba lagi."
+    assert "RawSeleniumSecret" not in str(report.call_args_list)
+    assert "RawSeleniumSecret" not in str(store.upsert.call_args_list)
+
+
+def test_penalized_proxy_is_cleared_when_no_healthy_replacement_exists(
+    monkeypatch,
+):
+    first_driver = MagicMock()
+    second_driver = MagicMock()
+    store = MagicMock()
+    proxy = SimpleNamespace(server_arg="http://proxy.test:8080")
+    manager = MagicMock()
+    manager.acquire.side_effect = [proxy, None]
+    report = MagicMock()
+    proxy_args = []
+    claim = MagicMock(
+        side_effect=[
+            AutomationError(
+                "NETWORK_FAILURE",
+                "Jaringan gagal.",
+                retryable=True,
+                penalize_proxy=True,
+            ),
+            "https://payments.google.com/checkout/success",
+        ]
+    )
+
+    def record_proxy_arg(profile_dir, proxy_arg, headless):
+        proxy_args.append(proxy_arg)
+        return []
+
+    monkeypatch.setattr(config, "MAX_RETRIES", 2)
+    monkeypatch.setattr("handlers.claim_handlers.build_chrome_args", record_proxy_arg)
+    monkeypatch.setattr(
+        "handlers.claim_handlers.build_driver",
+        MagicMock(side_effect=[first_driver, second_driver]),
+    )
+    monkeypatch.setattr("handlers.claim_handlers.make_options", lambda args: args)
+    monkeypatch.setattr(
+        "handlers.claim_handlers.create_device_profile",
+        lambda: object(),
+    )
+    monkeypatch.setattr("services.google_login.login", lambda *args: None)
+    monkeypatch.setattr("services.offer_claim.claim_trial", claim)
+    monkeypatch.setattr("handlers.claim_handlers.dump_browser_debug", MagicMock())
+    monkeypatch.setattr("handlers.claim_handlers.time.sleep", lambda delay: None)
+    monkeypatch.setattr("handlers.claim_handlers.random.uniform", lambda *args: 0)
+
+    result = _run_claim_flow(
+        report,
+        store,
+        manager,
+        bridge=None,
+        email="saved@gmail.com",
+        acc={"password": "secret"},
+        job_context=SimpleNamespace(job_id="job-5", cancel_event=Event()),
+    )
+
+    assert result == "https://payments.google.com/checkout/success"
+    assert proxy_args == [proxy.server_arg, None]
+    manager.report_failure.assert_called_once_with(proxy)
+    manager.report_success.assert_not_called()
+    assert any(
+        "koneksi langsung" in call.args[0]
+        for call in report.call_args_list
+    )

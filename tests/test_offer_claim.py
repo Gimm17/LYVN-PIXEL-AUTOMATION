@@ -225,6 +225,42 @@ def test_claim_trial_rejects_unsafe_checkout_redirect_from_real_scan(monkeypatch
     assert exc_info.value.code == "UNSAFE_CHECKOUT_URL"
 
 
+def test_scan_continues_when_first_cta_leaves_offer_url_unchanged(monkeypatch):
+    checkout_url = "https://payments.google.com/checkout/second"
+
+    class Cta:
+        text = "Claim free trial"
+
+        def __init__(self, driver, redirect_url=None):
+            self.driver = driver
+            self.redirect_url = redirect_url
+
+        def click(self):
+            if self.redirect_url is not None:
+                self.driver.current_url = self.redirect_url
+
+    class TwoCtaDriver:
+        current_url = ""
+        window_handles = ["main"]
+
+        def __init__(self):
+            self.ctas = [Cta(self), Cta(self, checkout_url)]
+
+        def get(self, url):
+            self.current_url = url
+
+        def find_elements(self, by, selector):
+            if selector == "button":
+                return self.ctas
+            return []
+
+    monkeypatch.setattr("services.offer_claim._warmup", lambda value: None)
+    monkeypatch.setattr("services.offer_claim._dismiss_cookie_banner", lambda value: None)
+    monkeypatch.setattr("services.offer_claim.time.sleep", lambda delay: None)
+
+    assert claim_trial(TwoCtaDriver(), bridge=None) == checkout_url
+
+
 def test_find_cta_candidates_by_keyword():
     class El:
         def __init__(self, text):

@@ -146,8 +146,6 @@ def _looks_like_checkout_candidate(url: str) -> bool:
         parsed = urlparse(url)
     except (TypeError, ValueError):
         return False
-    if parsed.hostname in _CHECKOUT_PATHS:
-        return True
     return any(
         parsed.path == prefix or parsed.path.startswith(f"{prefix}/")
         for prefixes in _CHECKOUT_PATHS.values()
