@@ -7,6 +7,7 @@ import subprocess
 import undetected_chromedriver as uc
 
 from services.device_simulator import DeviceProfile
+from services.proxy_transport import ProxyRuntime
 
 BASE_ARGS = [
     "--disable-blink-features=AutomationControlled",
@@ -45,10 +46,10 @@ def detect_chrome_major() -> int | None:
         return None
 
 
-def build_chrome_args(profile_dir: str, proxy_server: str | None, headless: bool) -> list[str]:
+def build_chrome_args(profile_dir: str, server_arg: str | None, headless: bool) -> list[str]:
     args = list(BASE_ARGS) + [f"--user-data-dir={profile_dir}", "--lang=en-US"]
-    if proxy_server:
-        args.append(f"--proxy-server={proxy_server}")
+    if server_arg:
+        args.append(f"--proxy-server={server_arg}")
     if headless:
         args.append("--headless=new")
     return args
@@ -80,6 +81,12 @@ def make_options(args_list: list[str]):
     for a in args_list:
         opts.add_argument(a)
     return opts
+
+
+def add_proxy_extension(options, runtime: ProxyRuntime) -> None:
+    """Attach a per-job authenticated proxy extension when required."""
+    if runtime.extension_dir is not None:
+        options.add_argument(f"--load-extension={runtime.extension_dir}")
 
 
 def build_driver(options, profile: DeviceProfile):

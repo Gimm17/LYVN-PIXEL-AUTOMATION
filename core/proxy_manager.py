@@ -16,6 +16,7 @@ class Proxy:
     scheme: str = "http"
     fails: int = 0
     cooldown_until: float = 0.0
+    quarantine_until: float = 0.0
 
     @property
     def url(self) -> str:
@@ -64,11 +65,29 @@ class ProxyManager:
     COOLDOWN_SECONDS = 90.0
     QUARANTINE_AFTER_FAILS = 3
 
-    def __init__(self, path: Path):
+    def __init__(
+            self,
+            path: Path,
+            *,
+            cooldown_seconds: float | None = None,
+            quarantine_seconds: float | None = None,
+            quarantine_after_fails: int | None = None,
+    ):
+        if cooldown_seconds is None or quarantine_seconds is None:
+            from config import PROXY_COOLDOWN_SECONDS, PROXY_QUARANTINE_SECONDS
+
+            if cooldown_seconds is None:
+                cooldown_seconds = PROXY_COOLDOWN_SECONDS
+            if quarantine_seconds is None:
+                quarantine_seconds = PROXY_QUARANTINE_SECONDS
         self._path = Path(path)
         self._proxies: list[Proxy] = []
         self._sticky: dict[str, Proxy] = {}
         self._lock = threading.Lock()
+        self.COOLDOWN_SECONDS = float(cooldown_seconds)
+        self.QUARANTINE_SECONDS = float(quarantine_seconds)
+        if quarantine_after_fails is not None:
+            self.QUARANTINE_AFTER_FAILS = int(quarantine_after_fails)
 
     def reload(self) -> int:
         """Muat ulang pool dari file; return jumlah entri unik."""
@@ -90,7 +109,7 @@ class ProxyManager:
         return [p for p in self._proxies if p.cooldown_until <= now and not self.quarantined(p)]
 
     def quarantined(self, p: Proxy) -> bool:
-        return p.fails >= self.QUARANTINE_AFTER_FAILS
+        return p.quarantine_until > time.time()
 
     def acquire(self, key: str | None = None) -> Proxy | None:
         """Ambil proxy: sticky untuk `key` bila masih sehat, selain itu rotasi acak."""
@@ -107,14 +126,21 @@ class ProxyManager:
                 self._sticky[key] = p
             return p
 
-    def report_failure(self, p: Proxy) -> None:
+    def report_failure(self, p: Proxy, *, penalize: bool = True) -> None:
+        if not penalize:
+            return
         with self._lock:
             p.fails += 1
-            p.cooldown_until = time.time() + self.COOLDOWN_SECONDS
+            now = time.time()
+            p.cooldown_until = now + self.COOLDOWN_SECONDS
+            if p.fails >= self.QUARANTINE_AFTER_FAILS:
+                p.quarantine_until = now + self.QUARANTINE_SECONDS
 
     def report_success(self, p: Proxy) -> None:
         with self._lock:
             p.fails = 0
+            p.cooldown_until = 0.0
+            p.quarantine_until = 0.0
 
     def release(self, key: str) -> None:
         with self._lock:
