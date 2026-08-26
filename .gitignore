@@ -4,6 +4,10 @@ __pycache__/
 .env
 proxies.txt
 data/accounts.json
+data/accounts.db
+data/accounts.db-*
+data/accounts.json.migrated.bak
+proxy_extensions/
 chrome_profiles/
 logs/
 .pytest_cache/
