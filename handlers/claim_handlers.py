@@ -1,7 +1,9 @@
-"""/claim, /links, /status + handler jawaban challenge & tombol batal."""
+"""Managed claims, job controls, and challenge routing."""
+import asyncio
 import logging
 import random
 import re
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -9,14 +11,21 @@ from telegram.ext import ContextTypes
 
 import config
 from core.errors import AutomationError
+from core.profile_paths import ProfileLease, profile_path_for
 from core.proxy_manager import ProxyManager
-from handlers.auth_handlers import make_store
-from handlers.common import require_admin, run_selenium_task
-from services.browser_factory import build_chrome_args, build_driver, make_options
+from handlers.common import get_services, require_admin
+from services.browser_factory import (
+    add_proxy_extension,
+    build_chrome_args,
+    build_driver,
+    make_options,
+)
 from services.captcha_bridge import CaptchaBridge
 from services.device_simulator import create_device_profile
-from services.diagnostics import dump_browser_debug
+from services.diagnostics import cleanup_debug_artifacts, dump_browser_debug
+from services.network_diagnostics import probe_ip
 from services.offer_claim import retry_claim, should_retry
+from services.proxy_transport import prepare_proxy_runtime
 
 log = logging.getLogger(__name__)
 
@@ -28,34 +37,205 @@ _SECRET_ASSIGNMENT_RE = re.compile(
 
 
 @require_admin
+async def cmd_jobs(update, context: ContextTypes.DEFAULT_TYPE):
+    records = get_services(context).job_manager.list_for_chat(
+        update.effective_chat.id
+    )
+    if not records:
+        await update.effective_message.reply_text("(belum ada job)")
+        return
+    lines = []
+    for record in records:
+        status = getattr(record.status, "value", str(record.status))
+        suffix = f" [{record.error_code}]" if record.error_code else ""
+        lines.append(f"{record.job_id} — {record.kind} — {status}{suffix}")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+@require_admin
+async def cmd_cancel(update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) != 1:
+        await update.effective_message.reply_text("Format: /cancel job_id")
+        return
+    services = get_services(context)
+    ok = services.job_manager.request_cancel(
+        context.args[0],
+        chat_id=update.effective_chat.id,
+        user_id=update.effective_user.id,
+    )
+    services.bridge_registry.cancel(
+        context.args[0],
+        update.effective_chat.id,
+        update.effective_user.id,
+    )
+    await update.effective_message.reply_text(
+        "Permintaan pembatalan diterima." if ok else "Job tidak ditemukan / bukan milik Anda."
+    )
+
+
+@require_admin
+async def cmd_answer(update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 2:
+        await update.effective_message.reply_text("Format: /answer job_id value")
+        return
+    job_id, answer = context.args[0], " ".join(context.args[1:]).strip()
+    try:
+        ok = get_services(context).bridge_registry.resolve(
+            job_id,
+            update.effective_chat.id,
+            update.effective_user.id,
+            answer,
+        )
+    except AutomationError as error:
+        await update.effective_message.reply_text(error.public_message)
+        return
+    await update.effective_message.reply_text(
+        "✅ Diterima." if ok else "Tidak ada challenge aktif untuk job ini."
+    )
+
+
+@require_admin
+async def cmd_netcheck(update, context: ContextTypes.DEFAULT_TYPE):
+    """Probe the selected HTTP route without launching Chrome or visiting Google."""
+    services = get_services(context)
+    proxy = services.proxy_manager.acquire(
+        f"netcheck:{update.effective_chat.id}:{update.effective_user.id}"
+    )
+    try:
+        info = await asyncio.to_thread(probe_ip, proxy.url if proxy else None)
+    except AutomationError as error:
+        if proxy is not None and error.penalize_proxy:
+            services.proxy_manager.report_failure(proxy)
+        await update.effective_message.reply_text(error.public_message)
+        return
+
+    if proxy is not None:
+        services.proxy_manager.report_success(proxy)
+    connection = info.get("connection") or {}
+    await update.effective_message.reply_text(
+        "\n".join(
+            [
+                f"Mode: {'proxy' if proxy else 'direct'}",
+                f"IP: {info.get('ip') or '-'}",
+                f"Country: {info.get('country') or '-'}",
+                f"ISP: {connection.get('isp') or '-'}",
+            ]
+        )
+    )
+
+
+@require_admin
 async def cmd_claim(update, context: ContextTypes.DEFAULT_TYPE):
     """/claim email"""
     if not context.args:
         await update.message.reply_text("Format: /claim email@gmail.com")
         return
     email = context.args[0].strip()
-    store = make_store()
+    services = get_services(context)
+    store = services.repository
     acc = store.get(email)
     if not acc or not acc.get("password"):
         await update.message.reply_text("Akun tidak ada / tanpa password. /login dulu.")
         return
     chat_id = update.effective_chat.id
-    mgr: ProxyManager = context.bot_data["proxy_mgr"]
-    bridge = CaptchaBridge(config.MANUAL_TIMEOUT_SECONDS)
-    context.bot_data["bridge"] = bridge
+    user_id = update.effective_user.id
+    loop = asyncio.get_running_loop()
 
-    async def send(text):
-        # plain text: URL checkout mengandung '_' yang merusak parser Markdown
-        await context.bot.send_message(chat_id, text)
+    def report(text):
+        asyncio.run_coroutine_threadsafe(
+            context.bot.send_message(chat_id, text),
+            loop,
+        )
 
-    def worker(report):
-        bridge._notify = lambda prompt, kind: report(
-            f"🔔 *Challenge* ({kind}):\n{prompt}\n\nBalas dengan mengetik jawabannya "
-            "di chat ini.")
-        _run_claim_flow(report, store, mgr, bridge, email, acc)
+    def worker(job_context):
+        _run_managed_claim(
+            job_context,
+            services,
+            chat_id=chat_id,
+            user_id=user_id,
+            email=email,
+            account=acc,
+            report=report,
+        )
 
-    run_selenium_task(send, worker)
-    await update.message.reply_text(f"⏳ Claim {email} dimulai.")
+    try:
+        record = services.job_manager.submit(
+            kind="claim",
+            chat_id=chat_id,
+            user_id=user_id,
+            account=email,
+            worker=worker,
+        )
+    except AutomationError as error:
+        await update.effective_message.reply_text(error.public_message)
+        return
+    await update.effective_message.reply_text(f"Job dibuat: {record.job_id}")
+
+
+def _run_managed_claim(
+    job_context,
+    services,
+    *,
+    chat_id: int,
+    user_id: int,
+    email: str,
+    account: dict,
+    report,
+):
+    profile_dir = profile_path_for(email)
+    lease = ProfileLease(profile_dir)
+    registered = False
+    acquired = False
+    try:
+        services.bridge_registry.register(
+            job_context.job_id,
+            chat_id,
+            user_id,
+            job_context=job_context,
+        )
+        registered = True
+        bridge = CaptchaBridge(
+            config.MANUAL_TIMEOUT_SECONDS,
+            registry=services.bridge_registry,
+            job_id=job_context.job_id,
+        )
+        lease.acquire()
+        acquired = True
+        _run_claim_flow(
+            report,
+            services.repository,
+            services.proxy_manager,
+            bridge,
+            email,
+            account,
+            job_context=job_context,
+            profile_dir=profile_dir,
+        )
+    finally:
+        cleanup_failed = False
+        active_error = sys.exc_info()[0] is not None
+        if registered:
+            try:
+                services.bridge_registry.cleanup_job(job_context.job_id)
+            except Exception:
+                cleanup_failed = True
+        if acquired:
+            try:
+                lease.release()
+            except Exception:
+                cleanup_failed = True
+        try:
+            cleanup_debug_artifacts(
+                config.LOGS_DIR,
+                config.DEBUG_ARTIFACT_RETENTION_DAYS,
+            )
+        except Exception:
+            cleanup_failed = True
+        if cleanup_failed and not active_error:
+            raise AutomationError(
+                "RESOURCE_CLEANUP_FAILED",
+                "Job resources could not be fully released.",
+            )
 
 
 def _run_claim_flow(
@@ -66,30 +246,56 @@ def _run_claim_flow(
     email,
     acc,
     job_context=None,
+    profile_dir=None,
 ):
     proxy = mgr.acquire(email)
-    profile_dir = config.PROFILES_DIR / f"profile_{email.replace('@', '_')}"
+    managed_resources = profile_dir is not None
+    profile_dir = profile_dir or profile_path_for(email)
     driver = None
+    proxy_runtime = None
 
     def check_cancelled() -> None:
         if job_context is not None and job_context.cancel_event.is_set():
             raise AutomationError("JOB_CANCELLED", "Job cancelled.")
 
     def operation() -> str:
-        nonlocal driver
+        nonlocal driver, proxy_runtime
         check_cancelled()
         try:
-            args_list = build_chrome_args(
-                str(profile_dir),
-                proxy.server_arg if proxy else None,
-                headless=config.HEADLESS,
-            )
             if driver is not None:
                 try:
                     driver.quit()
-                except Exception:
-                    pass
-            driver = build_driver(make_options(args_list), create_device_profile())
+                finally:
+                    unregister = getattr(job_context, "unregister_driver", None)
+                    if unregister is not None:
+                        unregister(driver)
+                driver = None
+            if proxy_runtime is not None:
+                proxy_runtime.cleanup()
+            if managed_resources:
+                job_id = job_context.job_id if job_context is not None else email
+                if proxy is not None:
+                    probe_ip(proxy.url)
+                proxy_runtime = prepare_proxy_runtime(
+                    proxy,
+                    config.DATA_DIR / "proxy_runtime",
+                    job_id,
+                )
+                server_arg = proxy_runtime.server_arg
+            else:
+                server_arg = proxy.server_arg if proxy else None
+            args_list = build_chrome_args(
+                str(profile_dir),
+                server_arg,
+                headless=config.HEADLESS,
+            )
+            options = make_options(args_list)
+            if proxy_runtime is not None:
+                add_proxy_extension(options, proxy_runtime)
+            driver = build_driver(options, create_device_profile())
+            register = getattr(job_context, "register_driver", None)
+            if register is not None:
+                register(driver)
             from services.google_login import login as glogin
             from services.offer_claim import claim_trial
 
@@ -113,7 +319,13 @@ def _run_claim_flow(
     def on_error(error: AutomationError, attempt: int) -> None:
         nonlocal proxy
         sanitized = _sanitize_claim_error(error.public_message, acc)
-        log.warning("attempt %d gagal utk %s: %s", attempt + 1, email, error.code)
+        correlation = job_context.job_id if job_context is not None else "unmanaged"
+        log.warning(
+            "claim attempt failed attempt=%d job_id=%s code=%s",
+            attempt + 1,
+            correlation,
+            error.code,
+        )
         store.upsert(
             email,
             {
@@ -160,11 +372,30 @@ def _run_claim_flow(
         report(f"❌ Claim gagal: {_sanitize_claim_error(error.public_message, acc)}")
         raise
     finally:
+        cleanup_failed = False
+        active_error = sys.exc_info()[0] is not None
         if driver is not None:
             try:
                 driver.quit()
             except Exception:
-                pass
+                cleanup_failed = True
+            finally:
+                unregister = getattr(job_context, "unregister_driver", None)
+                if unregister is not None:
+                    try:
+                        unregister(driver)
+                    except Exception:
+                        cleanup_failed = True
+        if proxy_runtime is not None:
+            try:
+                proxy_runtime.cleanup()
+            except Exception:
+                cleanup_failed = True
+        if cleanup_failed and not active_error:
+            raise AutomationError(
+                "RESOURCE_CLEANUP_FAILED",
+                "Job resources could not be fully released.",
+            )
 
 
 def _sanitize_claim_error(message: str, account: dict) -> str:
@@ -182,7 +413,7 @@ def _sanitize_claim_error(message: str, account: dict) -> str:
 
 @require_admin
 async def cmd_links(update, context: ContextTypes.DEFAULT_TYPE):
-    store = make_store()
+    store = get_services(context).repository
     rows = []
     for e in store.list_emails():
         url = (store.get(e) or {}).get("checkout_url")
@@ -193,66 +424,45 @@ async def cmd_links(update, context: ContextTypes.DEFAULT_TYPE):
 
 @require_admin
 async def cmd_status(update, context: ContextTypes.DEFAULT_TYPE):
-    mgr: ProxyManager = context.bot_data["proxy_mgr"]
+    mgr: ProxyManager = get_services(context).proxy_manager
     await update.message.reply_text(f"📡 {mgr.stats}")
 
 
 @require_admin
 async def on_text(update, context: ContextTypes.DEFAULT_TYPE):
     """Jawaban user untuk challenge aktif (nomor/OTP/kode captcha)."""
-    registry = context.bot_data.get("bridge_registry")
-    if registry is not None:
-        chat_id = update.effective_chat.id
-        user_id = update.effective_user.id
-        pending = registry.pending_for_owner(chat_id, user_id)
-        if pending is None:
-            return
-        answer = (update.effective_message.text or "").strip()
-        try:
-            ok = registry.resolve(pending.job_id, chat_id, user_id, answer)
-        except AutomationError as error:
-            await update.effective_message.reply_text(error.public_message)
-            return
-        await update.effective_message.reply_text(
-            "✅ Diterima." if ok else "Tidak ada challenge aktif."
-        )
+    registry = get_services(context).bridge_registry
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    pending = registry.pending_for_owner(chat_id, user_id)
+    if pending is None:
         return
-
-    # Temporary fallback until Task 10 migrates all job creation to the registry.
-    bridge: CaptchaBridge | None = context.bot_data.get("bridge")
-    if bridge and bridge.pending_kind:
-        try:
-            ok = bridge.resolve((update.effective_message.text or "").strip())
-        except AutomationError as error:
-            await update.effective_message.reply_text(error.public_message)
-            return
-        await update.effective_message.reply_text(
-            "✅ Diterima." if ok else "Tidak ada challenge aktif.")
+    answer = (update.effective_message.text or "").strip()
+    try:
+        ok = registry.resolve(pending.job_id, chat_id, user_id, answer)
+    except AutomationError as error:
+        await update.effective_message.reply_text(error.public_message)
+        return
+    await update.effective_message.reply_text(
+        "✅ Diterima." if ok else "Tidak ada challenge aktif."
+    )
 
 
 @require_admin
 async def on_cancel(update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    registry = context.bot_data.get("bridge_registry")
-    if registry is not None and query.data.startswith("bridge_cancel:"):
-        job_id = query.data.partition(":")[2]
-        ok = registry.cancel(
-            job_id,
-            update.effective_chat.id,
-            update.effective_user.id,
+    registry = get_services(context).bridge_registry
+    job_id = query.data.partition(":")[2]
+    ok = registry.cancel(
+        job_id,
+        update.effective_chat.id,
+        update.effective_user.id,
+    )
+    await query.edit_message_text(
+        text=(
+            "❌ Dibatalkan."
+            if ok
+            else "Tidak ada challenge aktif untuk job ini."
         )
-        await query.edit_message_text(
-            text=(
-                "❌ Dibatalkan."
-                if ok
-                else "Tidak ada challenge aktif untuk job ini."
-            )
-        )
-        return
-
-    # Temporary fallback until Task 10 removes context.bot_data["bridge"].
-    bridge = context.bot_data.get("bridge")
-    if bridge:
-        bridge.cancel()
-    await query.edit_message_text(text="❌ Dibatalkan.")
+    )

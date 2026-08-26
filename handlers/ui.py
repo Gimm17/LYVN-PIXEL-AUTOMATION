@@ -16,7 +16,12 @@ WELCOME = (
     "/accounts — lihat akun tersimpan\n"
     "/claim email — claim trial untuk akun\n"
     "/links — semua URL checkout tersimpan\n"
-    "/status — status proxy & job"
+    "/status — status proxy\n"
+    "/jobs — daftar job di chat ini\n"
+    "/cancel job\\_id — batalkan job milik Anda\n"
+    "/answer job\\_id value — jawab challenge tertentu\n"
+    "/netcheck — cek rute jaringan tanpa membuka Google\n"
+    "/account email — status akun tanpa rahasia"
 )
 
 

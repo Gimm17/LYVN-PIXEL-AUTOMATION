@@ -1,118 +1,268 @@
-"""/create dan /resume — buat akun baru + langsung claim, Selenium di background thread."""
+"""Managed ``/create`` and ``/resume`` account workflows."""
+import asyncio
 import logging
 import random
+import sys
 
 from telegram.ext import ContextTypes
 
 import config
-from core.proxy_manager import ProxyManager
-from handlers.auth_handlers import make_store
-from handlers.common import require_admin, run_selenium_task
+from core.errors import AutomationError
+from core.profile_paths import ProfileLease, profile_path_for
+from handlers.common import get_services, require_admin
 from services.account_creator import AccountCreator, generate_username
-from services.browser_factory import build_chrome_args, build_driver, make_options
+from services.browser_factory import (
+    add_proxy_extension,
+    build_chrome_args,
+    build_driver,
+    make_options,
+)
 from services.captcha_bridge import CaptchaBridge
-from services.device_simulator import create_device_profile
+from services.diagnostics import cleanup_debug_artifacts
+from services.network_diagnostics import probe_ip
+from services.proxy_transport import prepare_proxy_runtime
 
 log = logging.getLogger(__name__)
 
 
+def _threadsafe_reporter(context, chat_id: int, loop):
+    def report(text: str) -> None:
+        asyncio.run_coroutine_threadsafe(
+            context.bot.send_message(chat_id, text),
+            loop,
+        )
+
+    return report
+
+
 @require_admin
 async def cmd_create(update, context: ContextTypes.DEFAULT_TYPE):
+    services = get_services(context)
     chat_id = update.effective_chat.id
-    store = make_store()
-    mgr: ProxyManager = context.bot_data["proxy_mgr"]
-    bridge = CaptchaBridge(config.MANUAL_TIMEOUT_SECONDS)
-    context.bot_data["bridge"] = bridge
+    user_id = update.effective_user.id
     hint = generate_username("user", random.choice(["lyvn", "pixel", "auto"]))
-    sticky_key = f"{hint}@gmail.com"   # sama dengan key /claim agar IP konsisten
+    account_key = f"{hint}@gmail.com"
+    report = _threadsafe_reporter(context, chat_id, asyncio.get_running_loop())
 
-    async def send(text):
-        # plain text: email/URL bisa mengandung karakter Markdown
-        await context.bot.send_message(chat_id, text)
+    def worker(job_context):
+        _run_managed_create(
+            job_context,
+            services,
+            chat_id=chat_id,
+            user_id=user_id,
+            account_key=account_key,
+            report=report,
+        )
 
-    def worker(report, bridge_ref=bridge, hint_ref=sticky_key):
-        # notify: kirim prompt challenge ke Telegram sebelum thread memblokir
-        bridge_ref._notify = lambda prompt, kind: report(
-            f"🔔 *Challenge* ({kind}):\n{prompt}\n\nBalas dengan mengetik jawabannya "
-            "di chat ini.")
-        _run_create_flow(report, store, mgr, bridge_ref, hint_ref)
-
-    run_selenium_task(send, worker)
-    await update.message.reply_text("⏳ Job /create dimulai di background.")
+    try:
+        record = services.job_manager.submit(
+            kind="create",
+            chat_id=chat_id,
+            user_id=user_id,
+            account=account_key,
+            worker=worker,
+        )
+    except AutomationError as error:
+        await update.effective_message.reply_text(error.public_message)
+        return
+    await update.effective_message.reply_text(f"Job dibuat: {record.job_id}")
 
 
 @require_admin
 async def cmd_resume(update, context: ContextTypes.DEFAULT_TYPE):
-    """/resume — lanjutkan pendaftaran akun incomplete dari state terakhir."""
-    store = make_store()
-    mgr: ProxyManager = context.bot_data["proxy_mgr"]
-    incomplete = [e for e in store.list_emails()
-                  if (store.get(e) or {}).get("status") == "incomplete"]
-    if not incomplete:
-        await update.message.reply_text("Tidak ada akun incomplete.")
+    services = get_services(context)
+    incomplete = services.repository.find_by_status("incomplete")
+    requested = context.args[0].strip().lower() if context.args else ""
+
+    if requested:
+        if requested not in incomplete:
+            await update.effective_message.reply_text(
+                "Akun incomplete tersebut tidak ditemukan."
+            )
+            return
+        account_key = requested
+    elif not incomplete:
+        await update.effective_message.reply_text("Tidak ada akun incomplete.")
         return
-    email_hint = incomplete[0].split("@")[0]
+    elif len(incomplete) > 1:
+        await update.effective_message.reply_text(
+            "Ada beberapa akun incomplete. Gunakan /resume email."
+        )
+        return
+    else:
+        account_key = incomplete[0]
+
     chat_id = update.effective_chat.id
-    bridge = CaptchaBridge(config.MANUAL_TIMEOUT_SECONDS)
-    context.bot_data["bridge"] = bridge
+    user_id = update.effective_user.id
+    report = _threadsafe_reporter(context, chat_id, asyncio.get_running_loop())
 
-    async def send(text):
-        # plain text: email/URL bisa mengandung karakter Markdown
-        await context.bot.send_message(chat_id, text)
+    def worker(job_context):
+        _run_managed_create(
+            job_context,
+            services,
+            chat_id=chat_id,
+            user_id=user_id,
+            account_key=account_key,
+            report=report,
+        )
 
-    def worker(report, bridge_ref=bridge, hint_ref=incomplete[0]):
-        bridge_ref._notify = lambda prompt, kind: report(
-            f"🔔 *Challenge* ({kind}):\n{prompt}\n\nBalas dengan mengetik jawabannya "
-            "di chat ini.")
-        _run_create_flow(report, store, mgr, bridge_ref, hint_ref)
-
-    run_selenium_task(send, worker)
-    await update.message.reply_text(f"⏳ Resume {incomplete[0]} dimulai.")
-
-
-def _run_create_flow(report, store, mgr, bridge, username_hint):
-    """Flow bersama untuk /create dan /resume (dipanggil dari thread Selenium)."""
-    proxy = mgr.acquire(username_hint)
-    profile_dir = config.PROFILES_DIR / f"profile_{username_hint}"
-    args_list = build_chrome_args(str(profile_dir),
-                                  proxy.server_arg if proxy else None,
-                                  headless=config.HEADLESS)
-    driver = build_driver(make_options(args_list), create_device_profile())
     try:
+        record = services.job_manager.submit(
+            kind="resume",
+            chat_id=chat_id,
+            user_id=user_id,
+            account=account_key,
+            worker=worker,
+        )
+    except AutomationError as error:
+        await update.effective_message.reply_text(error.public_message)
+        return
+    await update.effective_message.reply_text(f"Job dibuat: {record.job_id}")
+
+
+def _run_managed_create(
+    job_context,
+    services,
+    *,
+    chat_id: int,
+    user_id: int,
+    account_key: str,
+    report,
+) -> None:
+    """Run one account workflow with job-scoped browser resources."""
+    proxy = services.proxy_manager.acquire(account_key)
+    runtime = None
+    driver = None
+    lease = ProfileLease(profile_path_for(account_key))
+    bridge_registered = False
+    lease_acquired = False
+    try:
+        services.bridge_registry.register(
+            job_context.job_id,
+            chat_id,
+            user_id,
+            job_context=job_context,
+        )
+        bridge_registered = True
+        bridge = CaptchaBridge(
+            config.MANUAL_TIMEOUT_SECONDS,
+            registry=services.bridge_registry,
+            job_id=job_context.job_id,
+        )
+        job_context.raise_if_cancelled()
+        if proxy is not None:
+            probe_ip(proxy.url)
+        runtime = prepare_proxy_runtime(
+            proxy,
+            config.DATA_DIR / "proxy_runtime",
+            job_context.job_id,
+        )
+        lease.acquire()
+        lease_acquired = True
+        args = build_chrome_args(
+            str(lease.profile_dir),
+            runtime.server_arg,
+            headless=config.HEADLESS,
+        )
+        options = make_options(args)
+        add_proxy_extension(options, runtime)
+        driver = build_driver(options)
+        job_context.register_driver(driver)
+        job_context.raise_if_cancelled()
+
         report("🆕 Memulai pendaftaran akun…")
-        creator = AccountCreator(driver, store, bridge)
-        result = creator.run(email_hint=username_hint)
+        result = AccountCreator(driver, services.repository, bridge).run(
+            email_hint=account_key
+        )
         if result["status"] != "created":
-            report(f"⚠️ Terhenti di state `{result['state']}`. /resume untuk lanjut.")
+            state = result.get("state", "-")
+            report(f"Pendaftaran terhenti di state {state}. Gunakan /resume.")
             return
         email = result["email"]
         report(f"✅ Akun dibuat: {email}")
-        _claim_for_account(report, driver, store, mgr, bridge, email, proxy)
+        _claim_for_account(
+            report,
+            driver,
+            services.repository,
+            services.proxy_manager,
+            bridge,
+            email,
+            proxy,
+        )
     finally:
+        cleanup_failed = False
+        active_error = sys.exc_info()[0] is not None
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                cleanup_failed = True
+            finally:
+                try:
+                    job_context.unregister_driver(driver)
+                except Exception:
+                    cleanup_failed = True
+        if runtime is not None:
+            try:
+                runtime.cleanup()
+            except Exception:
+                cleanup_failed = True
+        if bridge_registered:
+            try:
+                services.bridge_registry.cleanup_job(job_context.job_id)
+            except Exception:
+                cleanup_failed = True
+        if lease_acquired:
+            try:
+                lease.release()
+            except Exception:
+                cleanup_failed = True
         try:
-            driver.quit()
+            cleanup_debug_artifacts(
+                config.LOGS_DIR,
+                config.DEBUG_ARTIFACT_RETENTION_DAYS,
+            )
         except Exception:
-            pass
+            cleanup_failed = True
+        if cleanup_failed and not active_error:
+            raise AutomationError(
+                "RESOURCE_CLEANUP_FAILED",
+                "Job resources could not be fully released.",
+            )
 
 
-def _claim_for_account(report, driver, store, mgr, bridge, email, proxy):
-    """Setelah akun jadi: login (sesi sudah ada) lalu claim offer."""
-    from services.google_login import login as glogin
+def _claim_for_account(report, driver, repository, manager, bridge, email, proxy):
+    """Claim after account creation using the already authenticated browser."""
+    from services.google_login import login as google_login
     from services.offer_claim import claim_trial
 
-    acc = store.get(email) or {}
-    pw = bytearray(acc.get("password", "").encode())
+    account = repository.get(email) or {}
+    password = bytearray(account.get("password", "").encode())
     try:
-        glogin(driver, email, pw.decode(), acc.get("totp_secret", ""), bridge)
+        google_login(
+            driver,
+            email,
+            password.decode(),
+            account.get("totp_secret", ""),
+            bridge,
+        )
         report("🔎 Mencari offer Gemini Pro…")
         url = claim_trial(driver, bridge)
-        store.upsert(email, {"checkout_url": url})
+        repository.upsert(email, {"checkout_url": url})
         report(f"🎉 URL checkout:\n{url}")
-    except Exception as e:
-        log.warning("claim gagal utk %s: %s", email, e)
-        report(f"❌ Claim gagal: {e}")
-        if proxy:
-            mgr.report_failure(proxy)
+    except AutomationError as error:
+        log.warning("post-create claim failed code=%s", error.code)
+        report(f"❌ Claim gagal: {error.public_message}")
+        if proxy is not None and error.penalize_proxy:
+            manager.report_failure(proxy)
+        raise
+    except Exception:
+        log.error("unexpected post-create claim failure")
+        report("❌ Claim gagal secara tidak terduga.")
+        raise AutomationError(
+            "UNEXPECTED_ERROR",
+            "Claim gagal secara tidak terduga.",
+        ) from None
     finally:
-        for i in range(len(pw)):
-            pw[i] = 0
+        for index in range(len(password)):
+            password[index] = 0

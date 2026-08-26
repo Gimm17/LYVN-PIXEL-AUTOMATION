@@ -1,9 +1,15 @@
-"""Util bersama: auth admin, thread runner Selenium."""
-import asyncio
+"""Shared application services and Telegram authorization helpers."""
 import functools
-import threading
 
 import config
+
+
+def get_services(context):
+    """Return the application-scoped service container."""
+    services = context.bot_data.get("services")
+    if services is None:
+        raise RuntimeError("Application services are not initialized")
+    return services
 
 
 def is_authorized(update) -> bool:
@@ -29,16 +35,3 @@ def require_admin(fn):
             return
         return await fn(update, context, *args, **kwargs)
     return wrapper
-
-
-def run_selenium_task(coro_send, fn, *args):
-    """Jalankan fungsi blocking Selenium di thread daemon.
-    fn(report, *args): report(text) thread-safe → mengirim coro_send(text) ke loop utama."""
-    loop = asyncio.get_event_loop()
-
-    def report(text):
-        asyncio.run_coroutine_threadsafe(coro_send(text), loop)
-
-    t = threading.Thread(target=fn, args=(report, *args), daemon=True)
-    t.start()
-    return t

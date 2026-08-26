@@ -1,5 +1,6 @@
 """Integration coverage for persisted account-creation workflows."""
 
+import asyncio
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -8,9 +9,231 @@ import pytest
 
 import config
 from core.errors import AutomationError
-from handlers.claim_handlers import _run_claim_flow
+from handlers.claim_handlers import _run_claim_flow, cmd_claim
+from handlers.create_handlers import cmd_create, cmd_resume
 from services.account_creator import AccountCreator
-from tests.fakes import FakeBridge, ScriptedSignupDriver
+from tests.fakes import FakeBridge, ScriptedSignupDriver, fake_context, fake_text_update
+
+
+def _handler_services():
+    return SimpleNamespace(
+        repository=MagicMock(),
+        proxy_manager=MagicMock(),
+        job_manager=MagicMock(),
+        bridge_registry=MagicMock(),
+    )
+
+
+def test_create_submits_managed_job_and_reports_job_id(monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", {20})
+    services = _handler_services()
+    services.job_manager.submit.return_value = SimpleNamespace(job_id="job-create")
+    update = fake_text_update(20, 10, "/create")
+
+    asyncio.run(cmd_create(update, fake_context(services=services)))
+
+    call = services.job_manager.submit.call_args
+    assert call.kwargs["kind"] == "create"
+    assert call.kwargs["chat_id"] == 10
+    assert call.kwargs["user_id"] == 20
+    assert callable(call.kwargs["worker"])
+    assert "job-create" in update.effective_message.reply_text.await_args.args[0]
+
+
+def test_resume_requires_email_when_multiple_accounts_are_incomplete(monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", {20})
+    services = _handler_services()
+    services.repository.find_by_status.return_value = [
+        "first@gmail.com",
+        "second@gmail.com",
+    ]
+    update = fake_text_update(20, 10, "/resume")
+
+    asyncio.run(cmd_resume(update, fake_context(services=services)))
+
+    services.job_manager.submit.assert_not_called()
+    rendered = update.effective_message.reply_text.await_args.args[0]
+    assert "/resume email" in rendered
+
+
+def test_claim_submits_managed_job_for_requested_account(monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", {20})
+    services = _handler_services()
+    services.repository.get.return_value = {"password": "secret"}
+    services.job_manager.submit.return_value = SimpleNamespace(job_id="job-claim")
+    context = fake_context(services=services)
+    context.args = ["saved@gmail.com"]
+    update = fake_text_update(20, 10, "/claim saved@gmail.com")
+
+    asyncio.run(cmd_claim(update, context))
+
+    call = services.job_manager.submit.call_args
+    assert call.kwargs["kind"] == "claim"
+    assert call.kwargs["account"] == "saved@gmail.com"
+    assert "job-claim" in update.effective_message.reply_text.await_args.args[0]
+
+
+def test_managed_create_worker_releases_every_job_resource_on_failure(monkeypatch):
+    from handlers.create_handlers import _run_managed_create
+
+    services = _handler_services()
+    job_context = SimpleNamespace(
+        job_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        register_driver=MagicMock(),
+        unregister_driver=MagicMock(),
+        raise_if_cancelled=MagicMock(),
+    )
+    proxy = SimpleNamespace(url="http://proxy.test:8080")
+    services.proxy_manager.acquire.return_value = proxy
+    runtime = SimpleNamespace(server_arg=None, extension_dir=None, cleanup=MagicMock())
+    lease = MagicMock()
+    driver = MagicMock()
+
+    monkeypatch.setattr("handlers.create_handlers.prepare_proxy_runtime", lambda *args: runtime)
+    monkeypatch.setattr("handlers.create_handlers.ProfileLease", lambda *args: lease)
+    monkeypatch.setattr("handlers.create_handlers.build_driver", lambda *args, **kwargs: driver)
+    monkeypatch.setattr(
+        "handlers.create_handlers.probe_ip",
+        lambda *args, **kwargs: {"success": True},
+    )
+    monkeypatch.setattr(
+        "handlers.create_handlers.AccountCreator.run",
+        MagicMock(side_effect=AutomationError("SIGNUP_FAILED", "Signup failed.")),
+    )
+
+    with pytest.raises(AutomationError):
+        _run_managed_create(
+            job_context,
+            services,
+            chat_id=10,
+            user_id=20,
+            account_key="saved@gmail.com",
+            report=MagicMock(),
+        )
+
+    services.bridge_registry.register.assert_called_once_with(
+        job_context.job_id,
+        10,
+        20,
+        job_context=job_context,
+    )
+    services.bridge_registry.cleanup_job.assert_called_once_with(job_context.job_id)
+    job_context.register_driver.assert_called_once_with(driver)
+    job_context.unregister_driver.assert_called_once_with(driver)
+    driver.quit.assert_called_once_with()
+    runtime.cleanup.assert_called_once_with()
+    lease.acquire.assert_called_once_with()
+    lease.release.assert_called_once_with()
+
+
+def test_managed_create_cleanup_continues_when_driver_quit_fails(monkeypatch):
+    from handlers.create_handlers import _run_managed_create
+
+    services = _handler_services()
+    job_context = SimpleNamespace(
+        job_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        register_driver=MagicMock(),
+        unregister_driver=MagicMock(),
+        raise_if_cancelled=MagicMock(),
+    )
+    services.proxy_manager.acquire.return_value = None
+    runtime = SimpleNamespace(server_arg=None, extension_dir=None, cleanup=MagicMock())
+    lease = MagicMock()
+    driver = MagicMock()
+    driver.quit.side_effect = RuntimeError("driver quit failed")
+
+    monkeypatch.setattr("handlers.create_handlers.prepare_proxy_runtime", lambda *args: runtime)
+    monkeypatch.setattr("handlers.create_handlers.ProfileLease", lambda *args: lease)
+    monkeypatch.setattr("handlers.create_handlers.build_driver", lambda *args, **kwargs: driver)
+    monkeypatch.setattr(
+        "handlers.create_handlers.AccountCreator.run",
+        MagicMock(side_effect=AutomationError("SIGNUP_FAILED", "Signup failed.")),
+    )
+
+    with pytest.raises(AutomationError) as exc_info:
+        _run_managed_create(
+            job_context,
+            services,
+            chat_id=10,
+            user_id=20,
+            account_key="saved@gmail.com",
+            report=MagicMock(),
+        )
+
+    assert exc_info.value.code == "SIGNUP_FAILED"
+    job_context.unregister_driver.assert_called_once_with(driver)
+    runtime.cleanup.assert_called_once_with()
+    services.bridge_registry.cleanup_job.assert_called_once_with(job_context.job_id)
+    lease.release.assert_called_once_with()
+
+
+def test_managed_claim_cleanup_preserves_failure_when_driver_quit_fails(
+    tmp_path, monkeypatch
+):
+    driver = MagicMock()
+    driver.quit.side_effect = RuntimeError("driver quit failed")
+    runtime = SimpleNamespace(server_arg=None, extension_dir=None, cleanup=MagicMock())
+    manager = MagicMock()
+    manager.acquire.return_value = None
+    job_context = SimpleNamespace(
+        job_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        cancel_event=Event(),
+        register_driver=MagicMock(),
+        unregister_driver=MagicMock(),
+    )
+    original = AutomationError("INVALID_CREDENTIALS", "Credentials rejected.")
+
+    monkeypatch.setattr("handlers.claim_handlers.prepare_proxy_runtime", lambda *args: runtime)
+    monkeypatch.setattr("handlers.claim_handlers.build_driver", lambda *args, **kwargs: driver)
+    monkeypatch.setattr("services.google_login.login", MagicMock(side_effect=original))
+    monkeypatch.setattr("handlers.claim_handlers.dump_browser_debug", MagicMock())
+
+    with pytest.raises(AutomationError) as exc_info:
+        _run_claim_flow(
+            MagicMock(),
+            MagicMock(),
+            manager,
+            bridge=None,
+            email="saved@gmail.com",
+            acc={"password": "secret"},
+            job_context=job_context,
+            profile_dir=tmp_path / "profile",
+        )
+
+    assert exc_info.value is original
+    job_context.unregister_driver.assert_called_once_with(driver)
+    runtime.cleanup.assert_called_once_with()
+
+
+def test_managed_claim_releases_profile_when_bridge_cleanup_fails(monkeypatch):
+    from handlers.claim_handlers import _run_managed_claim
+
+    services = _handler_services()
+    services.bridge_registry.cleanup_job.side_effect = RuntimeError(
+        "bridge cleanup failed"
+    )
+    lease = MagicMock()
+    job_context = SimpleNamespace(job_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    original = AutomationError("CLAIM_FAILED", "Claim failed.")
+    monkeypatch.setattr("handlers.claim_handlers.ProfileLease", lambda *args: lease)
+    monkeypatch.setattr(
+        "handlers.claim_handlers._run_claim_flow",
+        MagicMock(side_effect=original),
+    )
+
+    with pytest.raises(AutomationError) as exc_info:
+        _run_managed_claim(
+            job_context,
+            services,
+            chat_id=10,
+            user_id=20,
+            email="saved@gmail.com",
+            account={"password": "secret"},
+            report=MagicMock(),
+        )
+
+    assert exc_info.value is original
+    lease.release.assert_called_once_with()
 
 
 def _seed_incomplete(repository, *, expected_state="names"):
