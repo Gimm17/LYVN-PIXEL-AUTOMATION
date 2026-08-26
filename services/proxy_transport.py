@@ -3,11 +3,35 @@ import hashlib
 import json
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from core.errors import AutomationError
 from core.proxy_manager import Proxy
+
+CLEANUP_ATTEMPTS = 3
+CLEANUP_RETRY_DELAY_SECONDS = 0.05
+
+
+def _remove_extension_dir(extension_dir: Path) -> None:
+    for attempt in range(CLEANUP_ATTEMPTS):
+        try:
+            shutil.rmtree(extension_dir)
+        except FileNotFoundError:
+            return
+        except OSError:
+            pass
+        if not extension_dir.exists():
+            return
+        if attempt < CLEANUP_ATTEMPTS - 1:
+            time.sleep(CLEANUP_RETRY_DELAY_SECONDS)
+    if extension_dir.exists():
+        raise AutomationError(
+            "PROXY_EXTENSION_CLEANUP_FAILED",
+            "Proxy authentication files could not be removed.",
+            retryable=False,
+        ) from None
 
 
 @dataclass(frozen=True)
@@ -25,7 +49,7 @@ class ProxyRuntime:
     def cleanup(self) -> None:
         """Release resources created for this proxy runtime."""
         if self.extension_dir is not None:
-            shutil.rmtree(self.extension_dir, ignore_errors=True)
+            _remove_extension_dir(self.extension_dir)
 
 
 def capability_for(proxy: Proxy | None) -> ProxyCapability:
@@ -99,15 +123,40 @@ def prepare_proxy_runtime(
     background_script = f"""\
 const proxyConfig = {proxy_config};
 const proxyCredentials = {credentials};
+const MAX_AUTH_ATTEMPTS = 2;
+const authAttempts = new Map();
 
 chrome.proxy.settings.set({{value: proxyConfig, scope: "regular"}});
 
 chrome.webRequest.onAuthRequired.addListener(
   (details, callback) => {{
-    callback(details.isProxy ? {{authCredentials: proxyCredentials}} : {{}});
+    if (!details.isProxy) {{
+      callback({{}});
+      return;
+    }}
+    const attempts = authAttempts.get(details.requestId) || 0;
+    if (attempts >= MAX_AUTH_ATTEMPTS) {{
+      authAttempts.delete(details.requestId);
+      callback({{cancel: true}});
+      return;
+    }}
+    authAttempts.set(details.requestId, attempts + 1);
+    callback({{authCredentials: proxyCredentials}});
   }},
   {{urls: ["<all_urls>"]}},
   ["asyncBlocking"]
+);
+
+const clearAuthAttempts = (details) => {{
+  authAttempts.delete(details.requestId);
+}};
+chrome.webRequest.onCompleted.addListener(
+  clearAuthAttempts,
+  {{urls: ["<all_urls>"]}}
+);
+chrome.webRequest.onErrorOccurred.addListener(
+  clearAuthAttempts,
+  {{urls: ["<all_urls>"]}}
 );
 """
     try:
@@ -120,6 +169,6 @@ chrome.webRequest.onAuthRequired.addListener(
             encoding="utf-8",
         )
     except Exception:
-        shutil.rmtree(extension_dir, ignore_errors=True)
+        _remove_extension_dir(extension_dir)
         raise
     return ProxyRuntime(None, extension_dir)
