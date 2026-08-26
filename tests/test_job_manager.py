@@ -302,3 +302,81 @@ def test_shutdown_wait_is_bounded_for_noncooperative_worker():
         manager.shutdown()
 
     assert manager.wait(job.job_id, 1).status == JobStatus.CANCELLED
+
+
+def test_fatal_driver_quit_failure_cannot_block_terminal_publication():
+    class FatalQuitError(BaseException):
+        pass
+
+    class FatalQuitDriver:
+        def __init__(self):
+            self.quit_calls = 0
+
+        def quit(self):
+            self.quit_calls += 1
+            raise FatalQuitError("cleanup failed")
+
+    driver = FatalQuitDriver()
+    manager = JobManager(max_workers=1)
+
+    def worker(ctx):
+        ctx.register_driver(driver)
+
+    try:
+        job = manager.submit("claim", 10, 20, "a@example.com", worker)
+
+        assert manager.wait(job.job_id, 1).status == JobStatus.SUCCEEDED
+        assert driver.quit_calls == 1
+        replacement = manager.submit(
+            "claim", 10, 20, "A@example.com", lambda ctx: None
+        )
+        assert manager.wait(replacement.job_id, 1).status == JobStatus.SUCCEEDED
+    finally:
+        manager.shutdown(timeout=1)
+
+
+def test_driver_registered_during_finalization_is_closed_immediately():
+    quit_started = Event()
+    allow_quit = Event()
+    worker_ready = Event()
+    finish_worker = Event()
+    contexts = []
+
+    class BlockingDriver:
+        def quit(self):
+            quit_started.set()
+            allow_quit.wait(1)
+
+    class RecordingDriver:
+        def __init__(self):
+            self.quit_calls = 0
+
+        def quit(self):
+            self.quit_calls += 1
+
+    first_driver = BlockingDriver()
+    late_driver = RecordingDriver()
+    manager = JobManager(max_workers=1)
+
+    def worker(ctx):
+        contexts.append(ctx)
+        ctx.register_driver(first_driver)
+        worker_ready.set()
+        finish_worker.wait(1)
+
+    try:
+        job = manager.submit("claim", 10, 20, "a@example.com", worker)
+        assert worker_ready.wait(1)
+        finish_worker.set()
+        assert quit_started.wait(1)
+
+        contexts[0].register_driver(late_driver)
+        allow_quit.set()
+
+        assert manager.wait(job.job_id, 1).status == JobStatus.SUCCEEDED
+        assert late_driver.quit_calls == 1
+        assert manager._jobs[job.job_id].drivers == {}
+    finally:
+        finish_worker.set()
+        allow_quit.set()
+        manager.shutdown(timeout=1)

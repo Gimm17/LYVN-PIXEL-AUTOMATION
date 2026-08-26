@@ -62,6 +62,7 @@ class _JobState:
     done_event: Event
     drivers: dict[int, _Driver]
     future: Future[None] | None
+    closing: bool
 
 
 class _Driver(Protocol):
@@ -136,6 +137,7 @@ class JobManager:
             done_event=Event(),
             drivers={},
             future=None,
+            closing=False,
         )
 
         with self._lock:
@@ -300,7 +302,8 @@ class JobManager:
         with self._lock:
             state = self._jobs[job_id]
             if (
-                state.cancel_event.is_set()
+                state.closing
+                or state.cancel_event.is_set()
                 or state.record.status in _TERMINAL_STATUSES
                 or not self._accepting
             ):
@@ -318,6 +321,7 @@ class JobManager:
     def _close_drivers(self, job_id: str) -> None:
         with self._lock:
             state = self._jobs[job_id]
+            state.closing = True
             drivers = list(state.drivers.values())
             state.drivers.clear()
         for driver in drivers:
@@ -373,6 +377,6 @@ def _sanitize_public_message(message: str) -> str:
 def _safe_quit(driver: _Driver) -> None:
     try:
         driver.quit()
-    except Exception:
+    except BaseException:
         # Cleanup is best-effort and must not hide the worker's outcome.
         pass
