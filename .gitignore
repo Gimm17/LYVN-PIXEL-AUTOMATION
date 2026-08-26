@@ -7,3 +7,4 @@ data/accounts.json
 chrome_profiles/
 logs/
 .pytest_cache/
+.worktrees/
