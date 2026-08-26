@@ -1,3 +1,4 @@
+import hashlib
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -65,6 +66,20 @@ def test_dump_browser_debug_keeps_page_source_when_screenshot_fails(tmp_path):
     )
 
     assert [path.suffix for path in artifacts] == [".html"]
+
+
+def test_dump_browser_debug_hashes_email_shaped_identifiers(tmp_path):
+    job_id = "alice@example.test"
+    error_code = "LOGIN_FAILED"
+
+    artifacts = dump_browser_debug(RecordingDriver(), job_id, error_code, tmp_path)
+
+    expected_job = hashlib.sha256(job_id.encode("utf-8")).hexdigest()[:20]
+    expected_error = hashlib.sha256(error_code.encode("utf-8")).hexdigest()[:20]
+    assert all(expected_job in artifact.name for artifact in artifacts)
+    assert all(expected_error in artifact.name for artifact in artifacts)
+    assert all("alice" not in artifact.name for artifact in artifacts)
+    assert all("example" not in artifact.name for artifact in artifacts)
 
 
 def test_cleanup_removes_only_expired_debug_files(tmp_path):

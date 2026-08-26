@@ -1,6 +1,7 @@
 """Safe browser failure artifacts for local troubleshooting."""
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,7 +21,6 @@ _QUERY_SECRET_RE = re.compile(
 _AUTHORIZATION_RE = re.compile(
     r"(\bauthorization\s*:\s*)[^\r\n<]+", re.IGNORECASE
 )
-_SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _DEBUG_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9._-]+_[A-Za-z0-9._-]+\.(?:html|png)$")
 
 
@@ -39,8 +39,7 @@ def sanitize_html(html: str) -> str:
 
 def _safe_artifact_component(value: str) -> str:
     sanitized = sanitize_html(str(value))
-    sanitized = _SAFE_COMPONENT_RE.sub("_", sanitized).strip("._-")
-    return sanitized or "unknown"
+    return hashlib.sha256(sanitized.encode("utf-8")).hexdigest()[:20]
 
 
 def dump_browser_debug(driver, job_id: str, error_code: str, logs_dir: Path) -> list[Path]:

@@ -1,11 +1,10 @@
-"""Stable, non-identifying browser profile paths and leases."""
+"""Stable, non-identifying browser profile paths and cross-process leases."""
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import os
-import secrets
 from pathlib import Path
+from typing import BinaryIO
 
 import config
 from core.errors import AutomationError
@@ -26,87 +25,68 @@ def profile_path_for(email: str, root: Path = config.PROFILES_DIR) -> Path:
     return Path(root) / f"profile_{digest}"
 
 
-def _pid_is_running(pid: int) -> bool:
-    """Check liveness without sending a signal or otherwise touching a process."""
-    if pid <= 0:
-        return False
-
+def _acquire_exclusive_lock(lock_file: BinaryIO) -> None:
     if os.name == "nt":
-        process_query_limited_information = 0x1000
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
-        if handle:
-            kernel32.CloseHandle(handle)
-            return True
-        # Access denied is ambiguous, so retain the lock rather than risk sharing.
-        return ctypes.get_last_error() == 5
+        import msvcrt
 
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+        lock_file.seek(0, os.SEEK_END)
+        if lock_file.tell() == 0:
+            lock_file.write(b"\0")
+            lock_file.flush()
+        lock_file.seek(0)
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        return
+
+    import fcntl
+
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _release_exclusive_lock(lock_file: BinaryIO) -> None:
+    lock_file.seek(0)
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+
+    import fcntl
+
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 class ProfileLease:
-    """Exclusive cross-process ownership marker for one profile directory."""
+    """Exclusive OS-level ownership of one browser profile directory."""
 
     def __init__(self, profile_dir: Path):
         self.profile_dir = Path(profile_dir)
         self.lock_path = self.profile_dir / ".lyvn.lock"
-        self._contents: str | None = None
+        self._lock_file: BinaryIO | None = None
 
     def acquire(self) -> None:
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        contents = f"{os.getpid()}\n{secrets.token_hex(16)}"
-
-        while True:
-            try:
-                fd = os.open(
-                    self.lock_path,
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                    0o600,
-                )
-            except FileExistsError:
-                if not self._remove_stale_lock():
-                    raise AutomationError(
-                        "PROFILE_IN_USE",
-                        "Browser profile is already in use.",
-                    )
-                continue
-
-            try:
-                os.write(fd, contents.encode("utf-8"))
-            finally:
-                os.close(fd)
-            self._contents = contents
+        if self._lock_file is not None:
             return
+
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = self.lock_path.open("a+b")
+        try:
+            _acquire_exclusive_lock(lock_file)
+        except OSError as error:
+            lock_file.close()
+            raise AutomationError(
+                "PROFILE_IN_USE",
+                "Browser profile is already in use.",
+            ) from error
+
+        self._lock_file = lock_file
 
     def release(self) -> None:
-        if self._contents is None:
+        if self._lock_file is None:
             return
+
+        lock_file = self._lock_file
+        self._lock_file = None
         try:
-            if self.lock_path.read_text(encoding="utf-8") == self._contents:
-                self.lock_path.unlink()
-        except FileNotFoundError:
-            pass
+            _release_exclusive_lock(lock_file)
         finally:
-            self._contents = None
-
-    def _remove_stale_lock(self) -> bool:
-        try:
-            lock_contents = self.lock_path.read_text(encoding="utf-8")
-            pid = int(lock_contents.splitlines()[0])
-        except (FileNotFoundError, ValueError, IndexError):
-            pid = 0
-
-        if _pid_is_running(pid):
-            return False
-
-        try:
-            self.lock_path.unlink()
-        except FileNotFoundError:
-            pass
-        return True
+            lock_file.close()
