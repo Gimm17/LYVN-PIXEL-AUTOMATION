@@ -239,10 +239,7 @@ def _is_authenticated_completion(driver) -> bool:
         or parsed.hostname not in _AUTHENTICATED_GOOGLE_HOSTS
     ):
         return False
-    if (
-        parsed.hostname == "accounts.google.com"
-        and "signup" in parsed.path.casefold()
-    ):
+    if "signup" in parsed.path.casefold():
         return False
     return _has_visible_marker(driver, _STATE_MARKERS[SignupState.DONE])
 

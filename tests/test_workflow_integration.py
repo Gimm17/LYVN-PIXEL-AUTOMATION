@@ -159,6 +159,21 @@ def test_account_marker_inside_signup_is_not_authenticated(repository, bridge):
     assert repository.get("saved@gmail.com")["status"] == "incomplete"
 
 
+def test_account_marker_on_myaccount_signup_path_is_not_authenticated(
+    repository, bridge
+):
+    _seed_incomplete(repository)
+    driver = ScriptedSignupDriver([
+        ("https://myaccount.google.com/signup/complete", "account-marker")
+    ])
+
+    with pytest.raises(AutomationError) as exc_info:
+        AccountCreator(driver, repository, bridge).resume("saved@gmail.com")
+
+    assert exc_info.value.code == "SIGNUP_SUCCESS_UNVERIFIED"
+    assert repository.get("saved@gmail.com")["status"] == "incomplete"
+
+
 def test_account_marker_on_external_hostname_is_not_authenticated(
     repository, bridge
 ):
