@@ -271,6 +271,7 @@ def _claim_for_account(
             password.decode(),
             account.get("totp_secret", ""),
             bridge,
+            headless=config.HEADLESS,
         )
         if job_context is not None:
             job_context.raise_if_cancelled()

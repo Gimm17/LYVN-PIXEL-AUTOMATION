@@ -312,7 +312,14 @@ def _run_claim_flow(
             from services.offer_claim import claim_trial
 
             password = acc.get("password", "")
-            glogin(driver, email, password, acc.get("totp_secret", ""), bridge)
+            glogin(
+                driver,
+                email,
+                password,
+                acc.get("totp_secret", ""),
+                bridge,
+                headless=config.HEADLESS,
+            )
             check_cancelled()
             report("🔎 Mencari offer…")
             url = claim_trial(driver, bridge)

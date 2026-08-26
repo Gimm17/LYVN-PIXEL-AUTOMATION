@@ -103,5 +103,12 @@ def build_driver(
         profile = profile.with_chrome_major(version_main)
     driver = (uc.Chrome(options=options, version_main=version_main)
               if version_main else uc.Chrome(options=options))
-    apply_cdp_emulation(driver, profile)
+    try:
+        apply_cdp_emulation(driver, profile)
+    except BaseException:
+        try:
+            driver.quit()
+        except BaseException:
+            pass
+        raise
     return driver

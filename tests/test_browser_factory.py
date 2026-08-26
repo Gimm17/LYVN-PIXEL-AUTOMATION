@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+import pytest
+
 import services.browser_factory as browser_factory
 from core.proxy_manager import Proxy
 from services.browser_factory import (
@@ -134,3 +136,28 @@ def test_build_driver_normalizes_supplied_profile_to_detected_major(monkeypatch)
         if call.args[0] == "Page.addScriptToEvaluateOnNewDocument"
     ]
     assert "version: '138'" in script_calls[0].args[1]["source"]
+
+
+def test_build_driver_quits_chrome_when_cdp_initialization_fails(monkeypatch):
+    driver = MagicMock()
+    failure = RuntimeError("CDP initialization failed")
+    monkeypatch.setattr(
+        browser_factory.uc,
+        "Chrome",
+        MagicMock(return_value=driver),
+    )
+    monkeypatch.setattr(
+        browser_factory,
+        "apply_cdp_emulation",
+        MagicMock(side_effect=failure),
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        browser_factory.build_driver(
+            MagicMock(),
+            profile=create_device_profile(chrome_major=135),
+            chrome_major=135,
+        )
+
+    assert exc_info.value is failure
+    driver.quit.assert_called_once_with()

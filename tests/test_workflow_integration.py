@@ -346,6 +346,63 @@ def test_managed_claim_cleanup_preserves_failure_when_driver_quit_fails(
     runtime.cleanup.assert_called_once_with()
 
 
+def test_claim_flow_passes_runtime_headless_setting_to_google_login(monkeypatch):
+    driver = MagicMock()
+    manager = MagicMock()
+    manager.acquire.return_value = None
+    login = MagicMock()
+    monkeypatch.setattr(config, "HEADLESS", False)
+    monkeypatch.setattr(
+        "handlers.claim_handlers.build_driver",
+        MagicMock(return_value=driver),
+    )
+    monkeypatch.setattr("services.google_login.login", login)
+    monkeypatch.setattr(
+        "services.offer_claim.claim_trial",
+        MagicMock(return_value="https://payments.google.com/checkout/success"),
+    )
+
+    _run_claim_flow(
+        MagicMock(),
+        MagicMock(),
+        manager,
+        bridge=None,
+        email="saved@gmail.com",
+        acc={"password": "secret"},
+        job_context=SimpleNamespace(job_id="job-headless", cancel_event=Event()),
+    )
+
+    assert login.call_args.kwargs["headless"] is False
+
+
+def test_post_create_claim_passes_runtime_headless_setting_to_google_login(
+    monkeypatch,
+):
+    from handlers.create_handlers import _claim_for_account
+
+    repository = MagicMock()
+    repository.get.return_value = {"password": "secret"}
+    login = MagicMock()
+    monkeypatch.setattr(config, "HEADLESS", False)
+    monkeypatch.setattr("services.google_login.login", login)
+    monkeypatch.setattr(
+        "services.offer_claim.claim_trial",
+        MagicMock(return_value="https://payments.google.com/checkout/success"),
+    )
+
+    _claim_for_account(
+        MagicMock(),
+        MagicMock(),
+        repository,
+        MagicMock(),
+        bridge=None,
+        email="saved@gmail.com",
+        proxy=None,
+    )
+
+    assert login.call_args.kwargs["headless"] is False
+
+
 def test_managed_claim_releases_profile_when_bridge_cleanup_fails(monkeypatch):
     from handlers.claim_handlers import _run_managed_claim
 
@@ -900,7 +957,10 @@ def test_claim_boundary_persists_sanitized_error_without_proxy_penalty(
     )
 
     monkeypatch.setattr("handlers.claim_handlers.build_driver", lambda *args: driver)
-    monkeypatch.setattr("services.google_login.login", lambda *args: None)
+    monkeypatch.setattr(
+        "services.google_login.login",
+        lambda *args, **kwargs: None,
+    )
     monkeypatch.setattr(
         "services.offer_claim.claim_trial",
         MagicMock(side_effect=error),
@@ -948,7 +1008,10 @@ def test_claim_cancellation_after_checkout_discovery_skips_persistence(monkeypat
         return "https://payments.google.com/checkout/success"
 
     monkeypatch.setattr("handlers.claim_handlers.build_driver", lambda *args: driver)
-    monkeypatch.setattr("services.google_login.login", lambda *args: None)
+    monkeypatch.setattr(
+        "services.google_login.login",
+        lambda *args, **kwargs: None,
+    )
     monkeypatch.setattr("services.offer_claim.claim_trial", discover_checkout)
 
     with pytest.raises(AutomationError) as exc_info:
@@ -1075,7 +1138,10 @@ def test_claim_retry_honors_cancellation_before_next_attempt(monkeypatch):
     delay = MagicMock(return_value=0)
 
     monkeypatch.setattr("handlers.claim_handlers.build_driver", lambda *args: driver)
-    monkeypatch.setattr("services.google_login.login", lambda *args: None)
+    monkeypatch.setattr(
+        "services.google_login.login",
+        lambda *args, **kwargs: None,
+    )
     monkeypatch.setattr("services.offer_claim.claim_trial", operation)
     monkeypatch.setattr("handlers.claim_handlers.dump_browser_debug", MagicMock())
     monkeypatch.setattr("handlers.claim_handlers.time.sleep", sleep)
@@ -1119,7 +1185,10 @@ def test_claim_retry_checks_cancellation_immediately_before_sleep(monkeypatch):
         return 0
 
     monkeypatch.setattr("handlers.claim_handlers.build_driver", lambda *args: driver)
-    monkeypatch.setattr("services.google_login.login", lambda *args: None)
+    monkeypatch.setattr(
+        "services.google_login.login",
+        lambda *args, **kwargs: None,
+    )
     monkeypatch.setattr("services.offer_claim.claim_trial", operation)
     monkeypatch.setattr("handlers.claim_handlers.dump_browser_debug", MagicMock())
     monkeypatch.setattr("handlers.claim_handlers.time.sleep", sleep)
@@ -1235,7 +1304,10 @@ def test_penalized_proxy_is_cleared_when_no_healthy_replacement_exists(
         "handlers.claim_handlers.create_device_profile",
         lambda: object(),
     )
-    monkeypatch.setattr("services.google_login.login", lambda *args: None)
+    monkeypatch.setattr(
+        "services.google_login.login",
+        lambda *args, **kwargs: None,
+    )
     monkeypatch.setattr("services.offer_claim.claim_trial", claim)
     monkeypatch.setattr("handlers.claim_handlers.dump_browser_debug", MagicMock())
     monkeypatch.setattr("handlers.claim_handlers.time.sleep", lambda delay: None)

@@ -40,6 +40,21 @@ def test_sanitize_html_removes_authorization_values():
     assert cleaned == "authorization: [REDACTED]"
 
 
+def test_sanitize_html_redacts_hidden_and_token_named_input_values():
+    html = (
+        '<input value="hidden-secret" type="hidden" name="csrf">'
+        '<input type="text" value="token-secret" name="access_token">'
+        '<input name="display_name" value="Alice">'
+    )
+
+    cleaned = sanitize_html(html)
+
+    assert "hidden-secret" not in cleaned
+    assert "token-secret" not in cleaned
+    assert cleaned.count('[REDACTED]') == 2
+    assert 'value="Alice"' in cleaned
+
+
 def test_dump_browser_debug_writes_safe_names_and_sanitized_page_source(tmp_path):
     artifacts = dump_browser_debug(
         RecordingDriver(),

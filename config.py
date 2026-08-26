@@ -44,11 +44,19 @@ def _env_int(key: str, default: int = 0) -> int:
         return default
 
 
+def _env_admin_ids(key: str = "ADMIN_USER_IDS") -> set[int]:
+    values = set()
+    for raw_value in _env_text(key).replace(";", ",").split(","):
+        try:
+            values.add(int(raw_value.strip()))
+        except (TypeError, ValueError):
+            continue
+    return values
+
+
 # --- Telegram ---
 TELEGRAM_BOT_TOKEN = _env_text("TELEGRAM_BOT_TOKEN")
-ADMIN_USER_IDS = {
-    int(x) for x in _env_text("ADMIN_USER_IDS").replace(";", ",").split(",") if x.strip().isdigit()
-}
+ADMIN_USER_IDS = _env_admin_ids()
 ENCRYPTION_KEY = _env_text("ENCRYPTION_KEY")
 HEADLESS = _env_flag("HEADLESS", True)
 
@@ -64,15 +72,35 @@ PROXY_COOLDOWN_SECONDS = _env_int("PROXY_COOLDOWN_SECONDS", 90)
 PROXY_QUARANTINE_SECONDS = _env_int("PROXY_QUARANTINE_SECONDS", 300)
 PROXIES_FILE = ROOT / "proxies.txt"
 
+_INTEGER_ENV_KEYS = (
+    "MAX_RETRIES",
+    "MANUAL_TIMEOUT_SECONDS",
+    "SESSION_TTL_SECONDS",
+    "MAX_BROWSER_WORKERS",
+    "DEBUG_ARTIFACT_RETENTION_DAYS",
+    "PROXY_COOLDOWN_SECONDS",
+    "PROXY_QUARANTINE_SECONDS",
+)
+
 
 def validate_runtime_config() -> list[str]:
     from cryptography.fernet import Fernet
 
     errors = []
+    for key in _INTEGER_ENV_KEYS:
+        raw_value = os.environ.get(key)
+        if raw_value is None:
+            continue
+        try:
+            int(raw_value)
+        except (TypeError, ValueError):
+            errors.append(f"{key} wajib berupa bilangan bulat")
     if not TELEGRAM_BOT_TOKEN:
         errors.append("TELEGRAM_BOT_TOKEN wajib diisi")
     if not ADMIN_USER_IDS:
         errors.append("ADMIN_USER_IDS wajib berisi minimal satu admin")
+    elif any(admin_id <= 0 for admin_id in ADMIN_USER_IDS):
+        errors.append("ADMIN_USER_IDS wajib berisi bilangan bulat positif")
     try:
         Fernet(ENCRYPTION_KEY.encode())
     except Exception:

@@ -11,6 +11,16 @@ _INPUT_TAG_RE = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
 _PASSWORD_TYPE_RE = re.compile(
     r"\btype\s*=\s*(?:\"password\"|'password'|password\b)", re.IGNORECASE
 )
+_HIDDEN_TYPE_RE = re.compile(
+    r"\btype\s*=\s*(?:\"hidden\"|'hidden'|hidden\b)", re.IGNORECASE
+)
+_SECRET_INPUT_ATTRIBUTE_RE = re.compile(
+    r"\b(?:name|id|autocomplete)\s*=\s*(?:"
+    r'"[^\"]*(?:token|password|passwd|secret|api[_-]?key|authorization|csrf|xsrf)[^\"]*"'
+    r"|'[^']*(?:token|password|passwd|secret|api[_-]?key|authorization|csrf|xsrf)[^']*'"
+    r"|[^\s>]*(?:token|password|passwd|secret|api[_-]?key|authorization|csrf|xsrf)[^\s>]*)",
+    re.IGNORECASE,
+)
 _VALUE_RE = re.compile(
     r"\bvalue\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", re.IGNORECASE
 )
@@ -26,13 +36,17 @@ _DEBUG_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9._-]+_[A-Za-z0-9._-]+\.(?:html|png)
 
 def sanitize_html(html: str) -> str:
     """Redact common credential-bearing values before browser HTML is stored."""
-    def redact_password_input(match: re.Match[str]) -> str:
+    def redact_sensitive_input(match: re.Match[str]) -> str:
         tag = match.group(0)
-        if _PASSWORD_TYPE_RE.search(tag):
+        if (
+            _PASSWORD_TYPE_RE.search(tag)
+            or _HIDDEN_TYPE_RE.search(tag)
+            or _SECRET_INPUT_ATTRIBUTE_RE.search(tag)
+        ):
             return _VALUE_RE.sub("value=\"[REDACTED]\"", tag)
         return tag
 
-    sanitized = _INPUT_TAG_RE.sub(redact_password_input, html)
+    sanitized = _INPUT_TAG_RE.sub(redact_sensitive_input, html)
     sanitized = _QUERY_SECRET_RE.sub(r"\1=[REDACTED]", sanitized)
     return _AUTHORIZATION_RE.sub(r"\1[REDACTED]", sanitized)
 
