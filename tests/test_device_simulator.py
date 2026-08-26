@@ -28,3 +28,10 @@ def test_js_overrides_contain_spoof():
     assert "navigator.webdriver" in js
     assert "Adreno" in js          # WebGL spoof
     assert "maxTouchPoints" in js
+
+
+def test_explicit_chrome_major_is_consistent_in_ua_and_client_hints():
+    profile = create_device_profile(chrome_major=137)
+
+    assert "Chrome/137." in profile.user_agent
+    assert "version: '137'" in profile.navigator_overrides_js()

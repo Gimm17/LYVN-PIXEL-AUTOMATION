@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock
 
+import services.browser_factory as browser_factory
 from core.proxy_manager import Proxy
 from services.browser_factory import (
     add_proxy_extension,
@@ -74,3 +75,62 @@ def test_js_injection_uses_profile_overrides():
     js_call = [c for c in driver.execute_cdp_cmd.call_args_list
                if c.args[0] == "Page.addScriptToEvaluateOnNewDocument"][0]
     assert "navigator.webdriver" in js_call.args[1]["source"]
+
+
+def test_build_driver_uses_detected_chrome_major_for_generated_profile(monkeypatch):
+    driver = MagicMock()
+    options = MagicMock()
+    monkeypatch.setattr(browser_factory, "detect_chrome_major", lambda: 137)
+    monkeypatch.setattr(browser_factory.uc, "Chrome", MagicMock(return_value=driver))
+
+    browser_factory.build_driver(options, profile=None)
+
+    browser_factory.uc.Chrome.assert_called_once_with(
+        options=options,
+        version_main=137,
+    )
+    ua_calls = [
+        call
+        for call in driver.execute_cdp_cmd.call_args_list
+        if call.args[0] == "Network.setUserAgentOverride"
+    ]
+    assert "Chrome/137." in ua_calls[0].args[1]["userAgent"]
+
+
+def test_build_driver_uses_explicit_chrome_major(monkeypatch):
+    driver = MagicMock()
+    monkeypatch.setattr(browser_factory, "detect_chrome_major", MagicMock(return_value=140))
+    monkeypatch.setattr(browser_factory.uc, "Chrome", MagicMock(return_value=driver))
+
+    browser_factory.build_driver(MagicMock(), profile=None, chrome_major=135)
+
+    browser_factory.detect_chrome_major.assert_not_called()
+    assert browser_factory.uc.Chrome.call_args.kwargs["version_main"] == 135
+    ua_calls = [
+        call
+        for call in driver.execute_cdp_cmd.call_args_list
+        if call.args[0] == "Network.setUserAgentOverride"
+    ]
+    assert "Chrome/135." in ua_calls[0].args[1]["userAgent"]
+
+
+def test_build_driver_normalizes_supplied_profile_to_detected_major(monkeypatch):
+    driver = MagicMock()
+    profile = create_device_profile(chrome_major=134)
+    monkeypatch.setattr(browser_factory, "detect_chrome_major", lambda: 138)
+    monkeypatch.setattr(browser_factory.uc, "Chrome", MagicMock(return_value=driver))
+
+    browser_factory.build_driver(MagicMock(), profile=profile)
+
+    ua_calls = [
+        call
+        for call in driver.execute_cdp_cmd.call_args_list
+        if call.args[0] == "Network.setUserAgentOverride"
+    ]
+    assert "Chrome/138." in ua_calls[0].args[1]["userAgent"]
+    script_calls = [
+        call
+        for call in driver.execute_cdp_cmd.call_args_list
+        if call.args[0] == "Page.addScriptToEvaluateOnNewDocument"
+    ]
+    assert "version: '138'" in script_calls[0].args[1]["source"]

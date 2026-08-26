@@ -1,14 +1,19 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pyotp
+import pytest
 
 import services.google_login as gl
+from core.errors import AutomationError
+from tests.fakes import FakeDriver
 
 
 def _driver_already_logged_in():
-    d = MagicMock()
-    d.current_url = "https://myaccount.google.com/"
-    return d
+    return FakeDriver(
+        url="https://myaccount.google.com/",
+        body="Manage your Google Account",
+    )
 
 
 def test_skip_when_session_valid():
@@ -17,9 +22,32 @@ def test_skip_when_session_valid():
 
 
 def test_not_logged_in_redirects_to_accounts():
-    d = MagicMock()
-    type(d).current_url = "https://accounts.google.com/something"
+    d = FakeDriver(
+        url="https://accounts.google.com/something",
+        body="Sign in",
+    )
     assert gl.is_logged_in(d) is False
+
+
+def test_chrome_error_page_is_not_logged_in():
+    driver = FakeDriver(url="chrome-error://chromewebdata/", body="")
+
+    assert gl.is_logged_in(driver) is False
+
+
+def test_unexpected_external_origin_is_not_logged_in():
+    driver = FakeDriver(url="https://example.com/", body="Welcome")
+
+    assert gl.is_logged_in(driver) is False
+
+
+def test_google_account_page_with_account_marker_is_logged_in():
+    driver = FakeDriver(
+        url="https://myaccount.google.com/",
+        body="Manage your Google Account",
+    )
+
+    assert gl.is_logged_in(driver) is True
 
 
 def test_totp_code_generation():
@@ -45,3 +73,96 @@ def test_classify_sms_otp_page_beats_phone():
     # halaman OTP SMS Indonesia memuat 'kode' DAN 'nomor' → harus otp, bukan phone
     assert gl.classify_page("Masukkan kode yang dikirim ke nomor Anda", "") == "otp"
     assert gl.classify_page("Enter the code sent to your phone", "") == "otp"
+
+
+def test_headless_captcha_raises_explicit_error():
+    driver = FakeDriver(
+        elements={"body": [SimpleNamespace(text="Confirm you're not a robot")]},
+        url="https://accounts.google.com/challenge/recaptcha",
+        body="Confirm you're not a robot",
+    )
+    driver.page_source = "<iframe src='recaptcha'></iframe>"
+
+    with pytest.raises(AutomationError) as exc_info:
+        gl.resolve_challenges(driver, bridge=MagicMock(), headless=True)
+
+    assert exc_info.value.code == "CAPTCHA_REQUIRES_VISIBLE_BROWSER"
+    assert "HEADLESS=0" in exc_info.value.public_message
+
+
+def test_challenge_timeout_has_structured_error():
+    driver = FakeDriver(
+        url="https://accounts.google.com/challenge/recaptcha",
+        body="Confirm you're not a robot",
+    )
+    driver.page_source = "<iframe src='recaptcha'></iframe>"
+    bridge = MagicMock()
+    bridge.request.return_value = SimpleNamespace(
+        timed_out=True,
+        cancelled=False,
+        answer="",
+    )
+
+    with pytest.raises(AutomationError) as exc_info:
+        gl.resolve_challenges(driver, bridge=bridge, headless=False)
+
+    assert exc_info.value.code == "CHALLENGE_TIMEOUT"
+
+
+def test_network_error_url_has_structured_error():
+    driver = FakeDriver(url="chrome-error://chromewebdata/", body="")
+
+    with pytest.raises(AutomationError) as exc_info:
+        gl.resolve_challenges(driver, bridge=None, headless=False)
+
+    assert exc_info.value.code == "NETWORK_FAILURE"
+    assert exc_info.value.retryable is True
+
+
+class _LoginDriver(FakeDriver):
+    def get(self, url):
+        self.current_url = url
+
+
+def _login_driver(body: str, *, include_totp: bool = False):
+    elements = {
+        gl.LOGIN_SELECTORS["email_input"]: [MagicMock()],
+        gl.LOGIN_SELECTORS["email_next"]: [MagicMock()],
+        gl.LOGIN_SELECTORS["password_input"]: [MagicMock()],
+        gl.LOGIN_SELECTORS["password_next"]: [MagicMock()],
+    }
+    if include_totp:
+        elements[gl.LOGIN_SELECTORS["totp_input"]] = [MagicMock()]
+    return _LoginDriver(elements=elements, body=body)
+
+
+def test_invalid_credentials_raise_sanitized_structured_error():
+    driver = _login_driver("Wrong password. Try again.")
+
+    with pytest.raises(AutomationError) as exc_info:
+        gl.login(driver, "person@example.com", "secret", headless=False)
+
+    assert exc_info.value.code == "INVALID_CREDENTIALS"
+    assert "person@example.com" not in exc_info.value.public_message
+    assert "?" not in exc_info.value.public_message
+
+
+def test_missing_totp_secret_raises_explicit_error():
+    driver = _login_driver(
+        "Enter the code from your authenticator app",
+        include_totp=True,
+    )
+
+    with pytest.raises(AutomationError) as exc_info:
+        gl.login(driver, "person@example.com", "secret", headless=False)
+
+    assert exc_info.value.code == "TOTP_REQUIRED"
+
+
+def test_unknown_post_login_state_has_structured_error():
+    driver = _login_driver("Sign in")
+
+    with pytest.raises(AutomationError) as exc_info:
+        gl.login(driver, "person@example.com", "secret", headless=False)
+
+    assert exc_info.value.code == "LOGIN_STATE_UNKNOWN"

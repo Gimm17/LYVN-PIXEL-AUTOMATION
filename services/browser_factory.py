@@ -6,7 +6,7 @@ import subprocess
 
 import undetected_chromedriver as uc
 
-from services.device_simulator import DeviceProfile
+from services.device_simulator import DeviceProfile, create_device_profile
 from services.proxy_transport import ProxyRuntime
 
 BASE_ARGS = [
@@ -89,9 +89,18 @@ def add_proxy_extension(options, runtime: ProxyRuntime) -> None:
         options.add_argument(f"--load-extension={runtime.extension_dir}")
 
 
-def build_driver(options, profile: DeviceProfile):
+def build_driver(
+    options,
+    profile: DeviceProfile | None = None,
+    *,
+    chrome_major: int | None = None,
+):
     """Launch Chrome dengan options terisi + terapkan emulasi."""
-    version_main = detect_chrome_major()
+    version_main = chrome_major if chrome_major is not None else detect_chrome_major()
+    if profile is None:
+        profile = create_device_profile(chrome_major=version_main)
+    elif version_main is not None and profile.chrome_major != version_main:
+        profile = profile.with_chrome_major(version_main)
     driver = (uc.Chrome(options=options, version_main=version_main)
               if version_main else uc.Chrome(options=options))
     apply_cdp_emulation(driver, profile)

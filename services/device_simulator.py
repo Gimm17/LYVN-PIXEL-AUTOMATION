@@ -1,7 +1,7 @@
 """Generator identitas device Pixel 10 Pro: IMEI Luhn, Android ID, UA jitter,
 dan JS override navigator/WebGL/canvas untuk injeksi CDP."""
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 def _luhn_checksum(digits: list[int]) -> int:
@@ -26,11 +26,16 @@ def _android_id() -> str:
     return "".join(random.choices("0123456789abcdef", k=16))
 
 
-_CHROME_MAJOR = random.randint(138, 141)
+def _chrome_patch(chrome_major: int) -> str:
+    return f"{chrome_major}.0.{random.randint(6778, 7200)}.{random.randint(20, 120)}"
 
 
-def _chrome_patch() -> str:
-    return f"{_CHROME_MAJOR}.0.{random.randint(6778, 7200)}.{random.randint(20, 120)}"
+def _user_agent(chrome_major: int) -> str:
+    return (
+        f"Mozilla/5.0 (Linux; Android 16; Pixel 10 Pro) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{_chrome_patch(chrome_major)} "
+        "Mobile Safari/537.36"
+    )
 
 
 @dataclass
@@ -40,6 +45,7 @@ class DeviceProfile:
     android_id: str
     user_agent: str
     build_id: str
+    chrome_major: int
     screen_width: int = 390
     screen_height: int = 844
     pixel_ratio: float = 3.0
@@ -60,8 +66,8 @@ class DeviceProfile:
                 mobile: true,
                 brands: [
                     {{brand: 'Not A;Brand', version: '99'}},
-                    {{brand: 'Chromium', version: '{_CHROME_MAJOR}'}},
-                    {{brand: 'Google Chrome', version: '{_CHROME_MAJOR}'}},
+                    {{brand: 'Chromium', version: '{self.chrome_major}'}},
+                    {{brand: 'Google Chrome', version: '{self.chrome_major}'}},
                 ],
                 getHighEntropyValues: async (hints) => ({{
                     platform: 'Android',
@@ -89,18 +95,26 @@ class DeviceProfile:
         }};
         """
 
+    def with_chrome_major(self, chrome_major: int) -> "DeviceProfile":
+        """Return this identity with UA fields aligned to a browser major."""
+        return replace(
+            self,
+            chrome_major=chrome_major,
+            user_agent=_user_agent(chrome_major),
+        )
 
-def create_device_profile() -> DeviceProfile:
-    patch = _chrome_patch()
-    ua = (
-        f"Mozilla/5.0 (Linux; Android 16; Pixel 10 Pro) AppleWebKit/537.36 "
-        f"(KHTML, like Gecko) Chrome/{patch} Mobile Safari/537.36"
-    )
+
+def create_device_profile(chrome_major: int | None = None) -> DeviceProfile:
+    if chrome_major is None:
+        chrome_major = random.randint(138, 141)
+    if isinstance(chrome_major, bool) or not isinstance(chrome_major, int) or chrome_major <= 0:
+        raise ValueError("chrome_major must be a positive integer")
     build = f"BQ3A.{random.randint(240100, 250900)}.000"
     return DeviceProfile(
         model="Pixel 10 Pro",
         imei=_random_imei(),
         android_id=_android_id(),
-        user_agent=ua,
+        user_agent=_user_agent(chrome_major),
         build_id=build,
+        chrome_major=chrome_major,
     )

@@ -1,10 +1,13 @@
 """Login Google: cookie-bypass → email → password → TOTP; deteksi challenge."""
 import logging
 import time
+from urllib.parse import urlsplit
 
 import pyotp
 
 import config
+from core.errors import AutomationError
+from services.browser_waits import click_first, wait_for_any, wait_for_transition
 from services.captcha_bridge import CaptchaBridge
 
 log = logging.getLogger(__name__)
@@ -13,15 +16,53 @@ LOGIN_SELECTORS = config.LOGIN_SELECTORS
 
 
 class GoogleLoginError(Exception):
+    """Deprecated compatibility exception; login now raises AutomationError."""
+
     pass
 
 
+_ACCOUNT_ORIGINS = {"myaccount.google.com"}
+_ACCOUNT_MARKERS = (
+    "manage your google account",
+    "kelola akun google anda",
+    "personal info",
+    "data & privacy",
+    "data dan privasi",
+)
+_INVALID_CREDENTIAL_MARKERS = (
+    "wrong password",
+    "incorrect password",
+    "couldn't find your google account",
+    "could not find your google account",
+    "enter a valid email",
+    "password salah",
+    "akun google tidak ditemukan",
+    "email atau nomor telepon tidak valid",
+)
+_NETWORK_ERROR_PREFIXES = (
+    "chrome-error://",
+    "edge-error://",
+    "about:neterror",
+    "about:network-error",
+)
+
+
+def _is_network_error_url(url: str) -> bool:
+    lowered = (url or "").strip().lower()
+    return lowered.startswith(_NETWORK_ERROR_PREFIXES) or "chromewebdata" in lowered
+
+
 def is_logged_in(driver) -> bool:
-    """True bila sesi persisten masih valid (tidak diarahkan ke halaman login)."""
+    """Require an account marker on an explicitly allowed Google origin."""
     try:
-        driver.get(config.MYACCOUNT_URL)
-        time.sleep(2)
-        return "accounts.google.com" not in driver.current_url
+        current_url = driver.current_url
+        if _is_network_error_url(current_url):
+            return False
+        parsed = urlsplit(current_url)
+        if parsed.scheme != "https" or parsed.hostname not in _ACCOUNT_ORIGINS:
+            return False
+        page_text = _safe_body(driver)["text"].lower()
+        return any(marker in page_text for marker in _ACCOUNT_MARKERS)
     except Exception:
         return False
 
@@ -62,47 +103,114 @@ def approve_security_alert(driver) -> bool:
     return False
 
 
-def login(driver, email: str, password_bytes, totp_secret: str = "",
-          bridge: CaptchaBridge | None = None) -> None:
+def login(
+    driver,
+    email: str,
+    password_bytes,
+    totp_secret: str = "",
+    bridge: CaptchaBridge | None = None,
+    headless: bool = True,
+) -> None:
     """Login ke akun Google. password_bytes: str | bytes | bytearray
     (bila bytearray, di-wipe pemanggil setelah dipakai)."""
     if is_logged_in(driver):
         log.info("Sesi persisten aktif untuk %s — skip kredensial", email)
         return
 
-    driver.get(config.LOGIN_URL)
-    time.sleep(3)
+    previous_url = getattr(driver, "current_url", "")
+    driver.get(config.MYACCOUNT_URL)
+    wait_for_transition(driver, previous_url, [], timeout=2.0)
+    if is_logged_in(driver):
+        log.info("Sesi persisten aktif — skip kredensial")
+        return
 
-    driver.find_element("css selector", LOGIN_SELECTORS["email_input"]).send_keys(email)
+    driver.get(config.LOGIN_URL)
+
+    email_element = _wait_for(driver, LOGIN_SELECTORS["email_input"])
+    email_element.send_keys(email)
+    previous_url = getattr(driver, "current_url", "")
     _click(driver, LOGIN_SELECTORS["email_next"])
-    time.sleep(3)
+    wait_for_transition(
+        driver,
+        previous_url,
+        [LOGIN_SELECTORS["password_input"]],
+        timeout=10.0,
+    )
+    _raise_if_terminal_login_error(driver)
 
     pwd_el = _wait_for(driver, LOGIN_SELECTORS["password_input"])
     pwd_el.send_keys(password_bytes.decode() if not isinstance(password_bytes, str)
                      else password_bytes)
+    previous_url = getattr(driver, "current_url", "")
     _click(driver, LOGIN_SELECTORS["password_next"])
-    time.sleep(4)
+    wait_for_transition(
+        driver,
+        previous_url,
+        [LOGIN_SELECTORS["totp_input"]],
+        timeout=2.0,
+    )
+    _raise_if_terminal_login_error(driver)
 
-    # TOTP (bila diset & diminta)
-    if totp_secret:
-        pins = driver.find_elements("css selector", LOGIN_SELECTORS["totp_input"])
-        if pins:
-            pins[0].send_keys(totp_code(totp_secret))
-            _click(driver, LOGIN_SELECTORS["totp_next"])
-            time.sleep(4)
+    pin = wait_for_any(
+        driver,
+        LOGIN_SELECTORS["totp_input"],
+        timeout=0.0,
+        required=False,
+    )
+    page_text = _safe_body(driver)["text"].lower()
+    totp_requested = pin is not None or any(
+        marker in page_text
+        for marker in ("authenticator app", "google authenticator", "totp")
+    )
+    if totp_requested and not totp_secret:
+        raise AutomationError(
+            "TOTP_REQUIRED",
+            "Akun memerlukan kode TOTP, tetapi secret TOTP belum tersedia.",
+        )
+    if pin is not None:
+        pin.send_keys(totp_code(totp_secret))
+        previous_url = getattr(driver, "current_url", "")
+        _click(driver, LOGIN_SELECTORS["totp_next"])
+        wait_for_transition(driver, previous_url, [], timeout=4.0)
+        _raise_if_terminal_login_error(driver)
 
-    _resolve_challenges(driver, bridge)
+    resolve_challenges(driver, bridge, headless=headless)
+    _raise_if_terminal_login_error(driver)
 
-    current = driver.current_url
-    if "myaccount.google.com" in current or "accounts.google.com" not in current:
+    if is_logged_in(driver):
         return
-    raise GoogleLoginError(f"Gagal login {email}: URL sekarang {current}")
+    raise AutomationError(
+        "LOGIN_STATE_UNKNOWN",
+        "Status login Google tidak dapat dipastikan.",
+    )
 
 
-def _resolve_challenges(driver, bridge: CaptchaBridge | None) -> None:
+def _raise_if_terminal_login_error(driver) -> None:
+    current_url = getattr(driver, "current_url", "")
+    if _is_network_error_url(current_url):
+        raise AutomationError(
+            "NETWORK_FAILURE",
+            "Halaman login gagal dimuat karena gangguan jaringan.",
+            retryable=True,
+            penalize_proxy=True,
+        )
+    page_text = _safe_body(driver)["text"].lower()
+    if any(marker in page_text for marker in _INVALID_CREDENTIAL_MARKERS):
+        raise AutomationError(
+            "INVALID_CREDENTIALS",
+            "Kredensial Google ditolak.",
+        )
+
+
+def resolve_challenges(
+    driver,
+    bridge: CaptchaBridge | None,
+    *,
+    headless: bool = True,
+) -> None:
     """Tangani challenge post-password via captcha_bridge (maks 5 ronde)."""
     for _ in range(5):
-        time.sleep(2)
+        _raise_if_terminal_login_error(driver)
         body = _safe_body(driver)
         kind = classify_page(body.get("text", ""), body.get("html", ""))
         if kind == "none":
@@ -111,26 +219,54 @@ def _resolve_challenges(driver, bridge: CaptchaBridge | None) -> None:
             approve_security_alert(driver)   # auto-approve, tanpa tanya user
             continue
         if kind == "captcha":
-            # captcha tidak bisa diisi otomatis — minta user lewat bridge lalu retry
+            if headless:
+                raise AutomationError(
+                    "CAPTCHA_REQUIRES_VISIBLE_BROWSER",
+                    "CAPTCHA memerlukan browser terlihat. Ulangi dengan HEADLESS=0.",
+                )
             if bridge is None:
-                raise GoogleLoginError("Captcha muncul tanpa bridge tersedia")
+                raise AutomationError(
+                    "CHALLENGE_INPUT_REQUIRED",
+                    "Challenge Google memerlukan input operator.",
+                )
             req = bridge.request("Google menampilkan CAPTCHA. Selesaikan di jendela "
                                  "Chrome (headless=0) lalu ketik 'ok' jika sudah.", kind="captcha")
-            if req.timed_out or req.cancelled:
-                raise GoogleLoginError("Captcha tidak diselesaikan")
+            if req.timed_out or req.cancelled or not req.answer:
+                raise AutomationError(
+                    "CHALLENGE_TIMEOUT",
+                    "Challenge Google tidak diselesaikan sebelum batas waktu.",
+                )
             continue
         if bridge is None:
-            raise GoogleLoginError(f"Challenge '{kind}' tanpa bridge tersedia")
+            raise AutomationError(
+                "CHALLENGE_INPUT_REQUIRED",
+                "Challenge Google memerlukan input operator.",
+            )
         req = bridge.request(f"Google minta {kind}. Ketik jawabannya.", kind=kind)
-        if req.timed_out or req.cancelled:
-            raise GoogleLoginError(f"Challenge {kind} tidak diselesaikan")
+        if req.timed_out or req.cancelled or not req.answer:
+            raise AutomationError(
+                "CHALLENGE_TIMEOUT",
+                "Challenge Google tidak diselesaikan sebelum batas waktu.",
+            )
         el = _wait_for(driver, config.SIGNUP_SELECTORS.get(
             f"{kind}_input", LOGIN_SELECTORS["totp_input"]))
         el.clear()
         el.send_keys(req.answer)
         from selenium.webdriver.common.keys import Keys
         el.send_keys(Keys.ENTER)
-        time.sleep(3)
+    raise AutomationError(
+        "LOGIN_STATE_UNKNOWN",
+        "Status login Google tidak dapat dipastikan.",
+    )
+
+
+def _resolve_challenges(
+    driver,
+    bridge: CaptchaBridge | None,
+    headless: bool = True,
+) -> None:
+    """Compatibility wrapper for callers using the old private name."""
+    resolve_challenges(driver, bridge, headless=headless)
 
 
 def _safe_body(driver) -> dict:
@@ -144,17 +280,8 @@ def _safe_body(driver) -> dict:
 
 
 def _wait_for(driver, css_group: str, timeout: float = 10.0):
-    from selenium.webdriver.support.ui import WebDriverWait
-    from selenium.webdriver.support import expected_conditions as EC
-    from selenium.webdriver.common.by import By
-    first_css = css_group.split(",")[0].strip()
-    return WebDriverWait(driver, timeout).until(
-        EC.presence_of_element_located((By.CSS_SELECTOR, first_css)))
+    return wait_for_any(driver, css_group, timeout)
 
 
-def _click(driver, css_group: str) -> None:
-    for css in [c.strip() for c in css_group.split(",")]:
-        els = driver.find_elements("css selector", css)
-        if els:
-            els[0].click()
-            return
+def _click(driver, css_group: str, timeout: float = 10.0) -> None:
+    click_first(driver, css_group, timeout)
