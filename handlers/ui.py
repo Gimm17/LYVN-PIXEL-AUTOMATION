@@ -2,9 +2,9 @@
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 
-def challenge_keyboard():
+def challenge_keyboard(job_id: str):
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("Batalkan", callback_data="bridge_cancel"),
+        InlineKeyboardButton("Batalkan", callback_data=f"bridge_cancel:{job_id}"),
     ]])
 
 

@@ -2,6 +2,7 @@ import threading
 import time
 
 from services.captcha_bridge import BridgeRequest, CaptchaBridge
+from services.bridge_registry import BridgeRegistry
 
 
 def test_wait_resolved_by_answer():
@@ -60,5 +61,35 @@ def test_pending_kind_visible_while_waiting():
     t.start()
     time.sleep(0.1)
     assert br.pending_kind == "phone"
-    br.resolve("123")
+    br.resolve("123456")
     t.join(timeout=2)
+
+
+def test_adapter_delegates_to_a_registered_job_bridge():
+    registry = BridgeRegistry(timeout_seconds=2)
+    registry.register("job-1", 10, 20)
+    bridge = CaptchaBridge(registry=registry, job_id="job-1")
+    seen = {}
+
+    def waiter():
+        seen["request"] = bridge.request("OTP", kind="otp")
+
+    thread = threading.Thread(target=waiter, daemon=True)
+    thread.start()
+    deadline = time.time() + 2
+    while time.time() < deadline and registry.pending_for_owner(10, 20) is None:
+        time.sleep(0.01)
+
+    assert registry.resolve("job-1", 10, 20, "123456") is True
+    thread.join(timeout=2)
+    assert seen["request"].answer == "123456"
+
+
+def test_legacy_notifier_assignment_remains_compatible():
+    notices = []
+    bridge = CaptchaBridge(timeout_seconds=0.01)
+    bridge._notify = lambda prompt, kind: notices.append((prompt, kind))
+
+    bridge.request("Complete CAPTCHA", kind="captcha")
+
+    assert notices == [("Complete CAPTCHA", "captcha")]

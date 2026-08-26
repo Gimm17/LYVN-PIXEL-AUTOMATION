@@ -1,71 +1,99 @@
-"""Jembatan challenge Selenium↔Telegram.
+"""Internal compatibility adapter for the job-scoped challenge registry.
 
-Selenium thread memanggil request() → handler Telegram mengirim screenshot +
-tombol → jawaban user dikirim lewat resolve()/cancel() → thread lanjut.
+New code should register a job with :class:`BridgeRegistry` and use the
+registry directly. ``CaptchaBridge`` temporarily preserves the blocking API
+used by the current login and signup services while Task 10 migrates callers.
 """
+from __future__ import annotations
+
 import threading
-from dataclasses import dataclass, field
+from pathlib import Path
+from uuid import uuid4
 
+from services.bridge_registry import BridgeRegistry, BridgeRequest, ChallengeNotice
 
-@dataclass
-class BridgeRequest:
-    prompt: str
-    kind: str                       # "phone" | "otp" | "captcha" | "alert"
-    answer: str = ""
-    cancelled: bool = False
-    timed_out: bool = False
-    _event: threading.Event = field(default_factory=threading.Event, repr=False)
+__all__ = ["BridgeRequest", "CaptchaBridge"]
 
 
 class CaptchaBridge:
-    def __init__(self, timeout_seconds: int | float = 300,
-                 notify=None):
-        """notify(prompt, kind): callable thread-safe yang mengirim prompt ke
-        Telegram SEBELUM thread Selenium memblokir (mis. report() dari common)."""
-        self.timeout_seconds = timeout_seconds
+    def __init__(
+        self,
+        timeout_seconds: int | float = 300,
+        notify=None,
+        *,
+        registry: BridgeRegistry | None = None,
+        job_id: str | None = None,
+    ):
         self._notify = notify
-        self._pending: BridgeRequest | None = None
         self._lock = threading.Lock()
+        self._active: BridgeRequest | None = None
 
-    def request(self, prompt: str, kind: str = "captcha") -> BridgeRequest:
-        """Dipanggil dari thread Selenium — BLOCKING sampai resolve/cancel/timeout."""
-        req = BridgeRequest(prompt=prompt, kind=kind)
+        if registry is None:
+            self._job_id = job_id or f"legacy-{uuid4()}"
+            self._registry = BridgeRegistry(
+                timeout_seconds=timeout_seconds,
+                notifier=self._notify_legacy,
+            )
+            self._registry.register(self._job_id, chat_id=0, user_id=0)
+        else:
+            if not job_id:
+                raise ValueError("job_id is required with a shared registry")
+            self._job_id = job_id
+            self._registry = registry
+
+    def request(
+        self,
+        prompt: str,
+        kind: str = "captcha",
+        *,
+        screenshot_path: str | Path | None = None,
+    ) -> BridgeRequest:
+        """Block until the registered job request resolves, cancels, or times out."""
+        request = self._registry.begin(
+            self._job_id,
+            kind,
+            prompt,
+            screenshot_path=screenshot_path,
+        )
         with self._lock:
-            self._pending = req
-        if self._notify:
-            try:
-                self._notify(prompt, kind)
-            except Exception:
-                pass  # notifikasi gagal tidak boleh mematikan flow utama
-        req._event.wait(timeout=self.timeout_seconds)
-        if not req._event.is_set():
-            req.timed_out = True
-        with self._lock:
-            if self._pending is req:
-                self._pending = None
-        return req
+            self._active = request
+        try:
+            return request.wait()
+        finally:
+            with self._lock:
+                if self._active is request:
+                    self._active = None
 
     def resolve(self, answer: str) -> bool:
         with self._lock:
-            req = self._pending
-            self._pending = None
-        if not req:
+            request = self._active
+        if request is None or not request.is_pending:
             return False
-        req.answer = answer
-        req._event.set()
-        return True
+        return self._registry.resolve(
+            self._job_id,
+            request.chat_id,
+            request.user_id,
+            answer,
+        )
 
     def cancel(self) -> bool:
         with self._lock:
-            req = self._pending
-            self._pending = None
-        if not req:
+            request = self._active
+        if request is None or not request.is_pending:
             return False
-        req.cancelled = True
-        req._event.set()
-        return True
+        return self._registry.cancel(
+            self._job_id,
+            request.chat_id,
+            request.user_id,
+        )
 
     @property
     def pending_kind(self) -> str | None:
         with self._lock:
-            return self._pending.kind if self._pending else None
+            request = self._active
+            return request.kind if request is not None and request.is_pending else None
+
+    def _notify_legacy(self, notice: ChallengeNotice) -> None:
+        notify = self._notify
+        if notify is not None:
+            notify(notice.prompt, notice.kind)

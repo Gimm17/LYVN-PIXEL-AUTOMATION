@@ -6,6 +6,7 @@ import time
 from telegram.ext import ContextTypes
 
 import config
+from core.errors import AutomationError
 from core.proxy_manager import ProxyManager
 from handlers.auth_handlers import make_store
 from handlers.common import require_admin, run_selenium_task
@@ -112,19 +113,62 @@ async def cmd_status(update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"📡 {mgr.stats}")
 
 
+@require_admin
 async def on_text(update, context: ContextTypes.DEFAULT_TYPE):
     """Jawaban user untuk challenge aktif (nomor/OTP/kode captcha)."""
+    registry = context.bot_data.get("bridge_registry")
+    if registry is not None:
+        chat_id = update.effective_chat.id
+        user_id = update.effective_user.id
+        pending = registry.pending_for_owner(chat_id, user_id)
+        if pending is None:
+            return
+        answer = (update.effective_message.text or "").strip()
+        try:
+            ok = registry.resolve(pending.job_id, chat_id, user_id, answer)
+        except AutomationError as error:
+            await update.effective_message.reply_text(error.public_message)
+            return
+        await update.effective_message.reply_text(
+            "✅ Diterima." if ok else "Tidak ada challenge aktif."
+        )
+        return
+
+    # Temporary fallback until Task 10 migrates all job creation to the registry.
     bridge: CaptchaBridge | None = context.bot_data.get("bridge")
     if bridge and bridge.pending_kind:
-        ok = bridge.resolve((update.effective_message.text or "").strip())
+        try:
+            ok = bridge.resolve((update.effective_message.text or "").strip())
+        except AutomationError as error:
+            await update.effective_message.reply_text(error.public_message)
+            return
         await update.effective_message.reply_text(
             "✅ Diterima." if ok else "Tidak ada challenge aktif.")
 
 
+@require_admin
 async def on_cancel(update, context: ContextTypes.DEFAULT_TYPE):
-    bridge = context.bot_data.get("bridge")
     query = update.callback_query
     await query.answer()
+    registry = context.bot_data.get("bridge_registry")
+    if registry is not None and query.data.startswith("bridge_cancel:"):
+        job_id = query.data.partition(":")[2]
+        ok = registry.cancel(
+            job_id,
+            update.effective_chat.id,
+            update.effective_user.id,
+        )
+        await query.edit_message_text(
+            text=(
+                "❌ Dibatalkan."
+                if ok
+                else "Tidak ada challenge aktif untuk job ini."
+            )
+        )
+        return
+
+    # Temporary fallback until Task 10 removes context.bot_data["bridge"].
+    bridge = context.bot_data.get("bridge")
     if bridge:
         bridge.cancel()
     await query.edit_message_text(text="❌ Dibatalkan.")

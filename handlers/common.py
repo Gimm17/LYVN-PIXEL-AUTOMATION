@@ -6,13 +6,26 @@ import threading
 import config
 
 
+def is_authorized(update) -> bool:
+    """Return whether the update belongs to a configured admin user."""
+    user = getattr(update, "effective_user", None)
+    user_id = getattr(user, "id", None)
+    if user_id is None:
+        return False
+    return not config.ADMIN_USER_IDS or user_id in config.ADMIN_USER_IDS
+
+
 def require_admin(fn):
     @functools.wraps(fn)
     async def wrapper(update, context, *args, **kwargs):
-        uid = update.effective_user.id if update.effective_user else 0
-        if config.ADMIN_USER_IDS and uid not in config.ADMIN_USER_IDS:
-            if update.message:
-                await update.message.reply_text("⛔ Bukan admin.")
+        if not is_authorized(update):
+            message = getattr(update, "effective_message", None)
+            if message is not None and hasattr(message, "reply_text"):
+                await message.reply_text("⛔ Bukan admin.")
+            else:
+                query = getattr(update, "callback_query", None)
+                if query is not None and hasattr(query, "answer"):
+                    await query.answer(text="⛔ Bukan admin.", show_alert=True)
             return
         return await fn(update, context, *args, **kwargs)
     return wrapper
