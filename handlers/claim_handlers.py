@@ -1,7 +1,9 @@
 """/claim, /links, /status + handler jawaban challenge & tombol batal."""
 import logging
 import random
+import re
 import time
+from datetime import datetime, timezone
 
 from telegram.ext import ContextTypes
 
@@ -13,8 +15,16 @@ from handlers.common import require_admin, run_selenium_task
 from services.browser_factory import build_chrome_args, build_driver, make_options
 from services.captcha_bridge import CaptchaBridge
 from services.device_simulator import create_device_profile
+from services.diagnostics import dump_browser_debug
+from services.offer_claim import retry_claim, should_retry
 
 log = logging.getLogger(__name__)
+
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"\b(password|passwd|token|secret|api[_-]?key)\s*([=:]\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+    re.IGNORECASE,
+)
 
 
 @require_admin
@@ -48,52 +58,112 @@ async def cmd_claim(update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"⏳ Claim {email} dimulai.")
 
 
-def _run_claim_flow(report, store, mgr, bridge, email, acc):
+def _run_claim_flow(
+    report,
+    store,
+    mgr,
+    bridge,
+    email,
+    acc,
+    job_context=None,
+):
     proxy = mgr.acquire(email)
     profile_dir = config.PROFILES_DIR / f"profile_{email.replace('@', '_')}"
     driver = None
-    try:
-        for attempt in range(config.MAX_RETRIES):
-            args_list = build_chrome_args(
-                str(profile_dir),
-                proxy.server_arg if proxy else None,
-                headless=config.HEADLESS)
-            if driver is not None:
-                try:
-                    driver.quit()
-                except Exception:
-                    pass
-            driver = build_driver(make_options(args_list), create_device_profile())
+
+    def check_cancelled() -> None:
+        if job_context is not None and job_context.cancel_event.is_set():
+            raise AutomationError("JOB_CANCELLED", "Job cancelled.")
+
+    def operation() -> str:
+        nonlocal driver
+        check_cancelled()
+        args_list = build_chrome_args(
+            str(profile_dir),
+            proxy.server_arg if proxy else None,
+            headless=config.HEADLESS,
+        )
+        if driver is not None:
             try:
-                from services.google_login import login as glogin
-                from services.offer_claim import claim_trial
-                password = acc.get("password", "")
-                glogin(driver, email, password, acc.get("totp_secret", ""), bridge)
-                report(f"🔎 Attempt {attempt + 1}/{config.MAX_RETRIES}: mencari offer…")
-                url = claim_trial(driver, bridge)
-                store.upsert(email, {"checkout_url": url})
-                if proxy:
-                    mgr.report_success(proxy)
-                report(f"🎉 URL checkout:\n{url}")
-                return
-            except Exception as e:
-                log.warning("attempt %d gagal utk %s: %s", attempt + 1, email, e)
-                report(f"⚠️ Attempt {attempt + 1} gagal: {e}")
-                if proxy:
-                    mgr.report_failure(proxy)
-                new_proxy = mgr.acquire(email)
-                if new_proxy is not None and (proxy is None or
-                                              new_proxy.server_arg != proxy.server_arg):
-                    proxy = new_proxy
-                    report("🔄 Ganti proxy, coba lagi…")
-                time.sleep(random.uniform(*config.RETRY_DELAY_RANGE))
-        report("❌ Semua attempt gagal. Cek folder logs/.")
+                driver.quit()
+            except Exception:
+                pass
+        driver = build_driver(make_options(args_list), create_device_profile())
+        from services.google_login import login as glogin
+        from services.offer_claim import claim_trial
+
+        password = acc.get("password", "")
+        glogin(driver, email, password, acc.get("totp_secret", ""), bridge)
+        report("🔎 Mencari offer…")
+        url = claim_trial(driver, bridge)
+        store.upsert(email, {"checkout_url": url})
+        report(f"🎉 URL checkout:\n{url}")
+        return url
+
+    def on_error(error: AutomationError, attempt: int) -> None:
+        nonlocal proxy
+        sanitized = _sanitize_claim_error(error.public_message, acc)
+        log.warning("attempt %d gagal utk %s: %s", attempt + 1, email, error.code)
+        store.upsert(
+            email,
+            {
+                "last_error_code": error.code,
+                "last_error_message": sanitized,
+                "last_error_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        if driver is not None:
+            job_id = job_context.job_id if job_context is not None else email
+            dump_browser_debug(driver, job_id, error.code, config.LOGS_DIR)
+        report(f"⚠️ Attempt {attempt + 1} gagal: {sanitized}")
+        if proxy is not None and error.penalize_proxy:
+            mgr.report_failure(proxy)
+        if should_retry(error, attempt, config.MAX_RETRIES):
+            check_cancelled()
+            new_proxy = mgr.acquire(email)
+            if new_proxy is not None and (
+                proxy is None or new_proxy.server_arg != proxy.server_arg
+            ):
+                proxy = new_proxy
+                report("🔄 Ganti proxy, coba lagi…")
+
+    def sleep_between_attempts(delay: float) -> None:
+        check_cancelled()
+        time.sleep(delay)
+
+    try:
+        url = retry_claim(
+            operation,
+            max_attempts=config.MAX_RETRIES,
+            on_error=on_error,
+            sleep_fn=sleep_between_attempts,
+            delay_fn=lambda: random.uniform(*config.RETRY_DELAY_RANGE),
+        )
+        if proxy is not None:
+            mgr.report_success(proxy)
+        return url
+    except AutomationError as error:
+        report(f"❌ Claim gagal: {_sanitize_claim_error(error.public_message, acc)}")
+        raise
     finally:
         if driver is not None:
             try:
                 driver.quit()
             except Exception:
                 pass
+
+
+def _sanitize_claim_error(message: str, account: dict) -> str:
+    cleaned = " ".join(str(message).split())
+    secrets = {
+        str(account.get(field, ""))
+        for field in ("password", "totp_secret")
+        if account.get(field)
+    }
+    for secret in sorted(secrets, key=len, reverse=True):
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _SECRET_ASSIGNMENT_RE.sub(r"\1\2[REDACTED]", cleaned)
+    return cleaned[:500] or "Claim failed."
 
 
 @require_admin

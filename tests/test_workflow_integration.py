@@ -1,8 +1,14 @@
 """Integration coverage for persisted account-creation workflows."""
 
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 import pytest
 
+import config
 from core.errors import AutomationError
+from handlers.claim_handlers import _run_claim_flow
 from services.account_creator import AccountCreator
 from tests.fakes import FakeBridge, ScriptedSignupDriver
 
@@ -511,3 +517,144 @@ def test_twentieth_state_action_may_transition_to_done(repository, bridge):
 
     assert result["status"] == "created"
     assert driver.index == 20
+
+
+def test_claim_boundary_persists_sanitized_error_without_proxy_penalty(
+    monkeypatch,
+):
+    driver = MagicMock()
+    store = MagicMock()
+    proxy = SimpleNamespace(server_arg="http://proxy.test:8080")
+    manager = MagicMock()
+    manager.acquire.return_value = proxy
+    context = SimpleNamespace(job_id="job-1", cancel_event=Event())
+    debug = MagicMock()
+    sleep = MagicMock()
+    error = AutomationError(
+        "INVALID_CREDENTIALS",
+        "password=SuperSecret1! was rejected",
+    )
+
+    monkeypatch.setattr("handlers.claim_handlers.build_driver", lambda *args: driver)
+    monkeypatch.setattr("services.google_login.login", lambda *args: None)
+    monkeypatch.setattr(
+        "services.offer_claim.claim_trial",
+        MagicMock(side_effect=error),
+    )
+    monkeypatch.setattr("handlers.claim_handlers.dump_browser_debug", debug)
+    monkeypatch.setattr("handlers.claim_handlers.time.sleep", sleep)
+
+    with pytest.raises(AutomationError) as exc_info:
+        _run_claim_flow(
+            MagicMock(),
+            store,
+            manager,
+            bridge=None,
+            email="saved@gmail.com",
+            acc={"password": "SuperSecret1!"},
+            job_context=context,
+        )
+
+    assert exc_info.value is error
+    saved = store.upsert.call_args.args[1]
+    assert saved["last_error_code"] == "INVALID_CREDENTIALS"
+    assert saved["last_error_message"] == "password=[REDACTED] was rejected"
+    assert saved["last_error_at"].endswith("+00:00")
+    manager.report_failure.assert_not_called()
+    sleep.assert_not_called()
+    debug.assert_called_once_with(
+        driver,
+        "job-1",
+        "INVALID_CREDENTIALS",
+        config.LOGS_DIR,
+    )
+
+
+def test_claim_retry_honors_cancellation_before_next_attempt(monkeypatch):
+    driver = MagicMock()
+    store = MagicMock()
+    proxy = SimpleNamespace(server_arg="http://proxy.test:8080")
+    context = SimpleNamespace(job_id="job-2", cancel_event=Event())
+    manager = MagicMock()
+    manager.acquire.return_value = proxy
+    manager.report_failure.side_effect = lambda value: context.cancel_event.set()
+    operation = MagicMock(
+        side_effect=AutomationError(
+            "NETWORK_FAILURE",
+            "Jaringan gagal.",
+            retryable=True,
+            penalize_proxy=True,
+        )
+    )
+    sleep = MagicMock()
+    delay = MagicMock(return_value=0)
+
+    monkeypatch.setattr("handlers.claim_handlers.build_driver", lambda *args: driver)
+    monkeypatch.setattr("services.google_login.login", lambda *args: None)
+    monkeypatch.setattr("services.offer_claim.claim_trial", operation)
+    monkeypatch.setattr("handlers.claim_handlers.dump_browser_debug", MagicMock())
+    monkeypatch.setattr("handlers.claim_handlers.time.sleep", sleep)
+    monkeypatch.setattr("handlers.claim_handlers.random.uniform", delay)
+
+    with pytest.raises(AutomationError) as exc_info:
+        _run_claim_flow(
+            MagicMock(),
+            store,
+            manager,
+            bridge=None,
+            email="saved@gmail.com",
+            acc={"password": "secret"},
+            job_context=context,
+        )
+
+    assert exc_info.value.code == "JOB_CANCELLED"
+    operation.assert_called_once_with(driver, None)
+    manager.report_failure.assert_called_once_with(proxy)
+    delay.assert_not_called()
+    sleep.assert_not_called()
+
+
+def test_claim_retry_checks_cancellation_immediately_before_sleep(monkeypatch):
+    driver = MagicMock()
+    store = MagicMock()
+    context = SimpleNamespace(job_id="job-3", cancel_event=Event())
+    manager = MagicMock()
+    manager.acquire.return_value = None
+    operation = MagicMock(
+        side_effect=AutomationError(
+            "OFFER_NAVIGATION_FAILED",
+            "Halaman gagal dimuat.",
+            retryable=True,
+        )
+    )
+    sleep = MagicMock()
+
+    def cancel_while_computing_delay(*args):
+        context.cancel_event.set()
+        return 0
+
+    monkeypatch.setattr("handlers.claim_handlers.build_driver", lambda *args: driver)
+    monkeypatch.setattr("services.google_login.login", lambda *args: None)
+    monkeypatch.setattr("services.offer_claim.claim_trial", operation)
+    monkeypatch.setattr("handlers.claim_handlers.dump_browser_debug", MagicMock())
+    monkeypatch.setattr("handlers.claim_handlers.time.sleep", sleep)
+    monkeypatch.setattr(
+        "handlers.claim_handlers.random.uniform",
+        cancel_while_computing_delay,
+    )
+
+    with pytest.raises(AutomationError) as exc_info:
+        _run_claim_flow(
+            MagicMock(),
+            store,
+            manager,
+            bridge=None,
+            email="saved@gmail.com",
+            acc={"password": "secret"},
+            job_context=context,
+        )
+
+    assert exc_info.value.code == "JOB_CANCELLED"
+    operation.assert_called_once_with(driver, None)
+    manager.report_failure.assert_not_called()
+    sleep.assert_not_called()
