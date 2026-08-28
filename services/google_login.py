@@ -78,6 +78,14 @@ def classify_page(page_text: str, page_html_snippet: str = "") -> str:
     t = page_text.lower()
     if "recaptcha" in page_html_snippet or "robot" in t:
         return "captcha"
+    if any(marker in t for marker in (
+        "check your phone",
+        "tap yes",
+        "google prompt",
+        "periksa ponsel",
+        "ketuk ya",
+    )):
+        return "google_prompt"
     if "was this you" in t or "new sign-in" in t or "aktivitas baru" in t:
         return "alert"
     if "kode" in t or ("code" in t and ("enter" in t or "verif" in t)):
@@ -217,6 +225,23 @@ def resolve_challenges(
             return
         if kind == "alert":
             approve_security_alert(driver)   # auto-approve, tanpa tanya user
+            continue
+        if kind == "google_prompt":
+            if bridge is None:
+                raise AutomationError(
+                    "CHALLENGE_INPUT_REQUIRED",
+                    "Google Prompt memerlukan konfirmasi operator.",
+                )
+            req = bridge.request(
+                "Google meminta konfirmasi di ponsel. Tekan 'Yes, it's me' "
+                "di aplikasi Google, lalu kirim OK.",
+                kind="google_prompt",
+            )
+            if req.timed_out or req.cancelled or not req.answer:
+                raise AutomationError(
+                    "CHALLENGE_TIMEOUT",
+                    "Google Prompt tidak dikonfirmasi sebelum batas waktu.",
+                )
             continue
         if kind == "captcha":
             if headless:

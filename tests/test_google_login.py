@@ -197,6 +197,34 @@ class _AnsweringBridge:
         )
 
 
+class _GooglePromptBridge:
+    def __init__(self, driver):
+        self.driver = driver
+        self.requests = []
+
+    def request(self, prompt: str, kind: str):
+        self.requests.append((prompt, kind))
+        self.driver.body = "Continue"
+        return SimpleNamespace(
+            timed_out=False,
+            cancelled=False,
+            answer="OK",
+        )
+
+
+def test_google_prompt_waits_for_operator_confirmation():
+    driver = FakeDriver(
+        url="https://accounts.google.com/challenge/dp",
+        body="Check your phone and tap Yes to verify it is you",
+    )
+    bridge = _GooglePromptBridge(driver)
+
+    gl.resolve_challenges(driver, bridge=bridge, headless=False)
+
+    assert bridge.requests[0][1] == "google_prompt"
+    assert "ponsel" in bridge.requests[0][0].lower()
+
+
 def test_delayed_otp_transition_does_not_repeat_operator_prompt():
     driver = _DelayedChallengeDriver("otp", "Enter the code")
     bridge = _AnsweringBridge("123456")
