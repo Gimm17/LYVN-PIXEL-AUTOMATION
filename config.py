@@ -148,7 +148,7 @@ CHECKOUT_URL_PATTERNS = [
 LOGIN_SELECTORS = {
     "email_input": '#identifierId, input[name="identifier"], input[type="email"]',
     "email_next": "#identifierNext",
-    "password_input": 'input[type="password"]',
+    "password_input": 'input[name="Passwd"], input[autocomplete="current-password"]',
     "password_next": "#passwordNext",
     "totp_input": "#totpPin",
     "totp_next": "#totpNext",

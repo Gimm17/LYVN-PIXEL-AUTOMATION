@@ -6,6 +6,7 @@ import pytest
 
 import services.google_login as gl
 from core.errors import AutomationError
+from services.browser_waits import wait_for_any
 from tests.fakes import FakeDriver
 
 
@@ -64,6 +65,21 @@ def test_email_selector_finds_current_google_identifier_input():
     found = gl._wait_for(driver, gl.LOGIN_SELECTORS["email_input"], timeout=0)
 
     assert found is identifier
+
+
+def test_password_selector_ignores_hidden_password_on_identifier_page():
+    """Google renders a hidden password decoy before password navigation."""
+    hidden_password = MagicMock()
+    driver = FakeDriver(elements={'input[type="password"]': [hidden_password]})
+
+    found = wait_for_any(
+        driver,
+        gl.LOGIN_SELECTORS["password_input"],
+        timeout=0,
+        required=False,
+    )
+
+    assert found is None
 
 
 def test_classify_challenge():
@@ -208,13 +224,15 @@ class _LoginDriver(FakeDriver):
 
 def _login_driver(body: str, *, include_totp: bool = False):
     email_input = MagicMock()
+    password_input = MagicMock()
     elements = {
         gl.LOGIN_SELECTORS["email_next"]: [MagicMock()],
-        gl.LOGIN_SELECTORS["password_input"]: [MagicMock()],
         gl.LOGIN_SELECTORS["password_next"]: [MagicMock()],
     }
     for selector in gl.LOGIN_SELECTORS["email_input"].split(","):
         elements[selector.strip()] = [email_input]
+    for selector in gl.LOGIN_SELECTORS["password_input"].split(","):
+        elements[selector.strip()] = [password_input]
     if include_totp:
         elements[gl.LOGIN_SELECTORS["totp_input"]] = [MagicMock()]
     return _LoginDriver(elements=elements, body=body)
