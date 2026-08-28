@@ -56,6 +56,16 @@ def test_totp_code_generation():
     assert len(code) == 6 and code.isdigit()
 
 
+def test_email_selector_finds_current_google_identifier_input():
+    """Google currently renders the identifier control as type=text."""
+    identifier = MagicMock()
+    driver = FakeDriver(elements={"#identifierId": [identifier]})
+
+    found = gl._wait_for(driver, gl.LOGIN_SELECTORS["email_input"], timeout=0)
+
+    assert found is identifier
+
+
 def test_classify_challenge():
     assert gl.classify_page("Verifikasi nomor telepon Anda", "input[type=tel]") == "phone"
     assert gl.classify_page("Enter the code", "input[name=code]") == "otp"
@@ -197,12 +207,14 @@ class _LoginDriver(FakeDriver):
 
 
 def _login_driver(body: str, *, include_totp: bool = False):
+    email_input = MagicMock()
     elements = {
-        gl.LOGIN_SELECTORS["email_input"]: [MagicMock()],
         gl.LOGIN_SELECTORS["email_next"]: [MagicMock()],
         gl.LOGIN_SELECTORS["password_input"]: [MagicMock()],
         gl.LOGIN_SELECTORS["password_next"]: [MagicMock()],
     }
+    for selector in gl.LOGIN_SELECTORS["email_input"].split(","):
+        elements[selector.strip()] = [email_input]
     if include_totp:
         elements[gl.LOGIN_SELECTORS["totp_input"]] = [MagicMock()]
     return _LoginDriver(elements=elements, body=body)

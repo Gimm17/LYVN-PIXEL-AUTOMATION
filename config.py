@@ -146,7 +146,7 @@ CHECKOUT_URL_PATTERNS = [
 
 # --- Selector (kumpulan terpusat agar mudah dipatch saat Google mengubah UI) ---
 LOGIN_SELECTORS = {
-    "email_input": 'input[type="email"]',
+    "email_input": '#identifierId, input[name="identifier"], input[type="email"]',
     "email_next": "#identifierNext",
     "password_input": 'input[type="password"]',
     "password_next": "#passwordNext",
